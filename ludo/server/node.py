@@ -5,7 +5,9 @@ The Node owns the parts of one server and connects them:
 - ring.py: ring membership: join, heartbeats, failure detection and ring
   repair (R-2), leaving and rejoining after a wrong suspicion,
 - election.py: the LCR leader election (R-3), a pure state machine; the node
-  feeds it the ELECTION/LEADER messages and restarts it on timeout.
+  feeds it the ELECTION/LEADER messages and restarts it on timeout,
+- lobby.py: the leader's lobby and the game offer along the ring,
+- gamemaster.py: the games hosted by this server and their clients.
 It dispatches every incoming message to the part that is responsible for it.
 """
 
@@ -24,9 +26,13 @@ from ludo.net import Connection
 from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, observe_hosts, read_message
 from ludo.server.discovery import Address, Discovery, Here, decide
 from ludo.server.election import LcrElection, Message
+from ludo.server.gamemaster import GameMaster
+from ludo.server.lobby import Lobbies
 from ludo.server.ring import Ring
 
 log = logging.getLogger("ludo.node")
+
+CLIENT_MESSAGES = ("JOIN_GAME", "ROLL", "MOVE")
 
 
 class Node:
@@ -42,6 +48,8 @@ class Node:
             config.cluster, self.uuid, config.discovery_port, config.broadcast,
             listen=True, on_datagram=self.on_datagram)
         self.ring = Ring(self.uuid, config.cluster, self.timings, self.events, self.discovery, owner=self)
+        self.gm = GameMaster(self.ring, self.events, self.timings)
+        self.lobbies = Lobbies(self.ring, self.gm, self.events, self.timings, config.game_size, self.is_leader)
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # ----------------------------------------------------------------- lifecycle
@@ -54,7 +62,7 @@ class Node:
         self._spawn(self.enter_ring())
         try:
             async with server:  # runs until cancelled (Ctrl-C)
-                await asyncio.gather(self.ring.heartbeat_loop(), self._tick_loop())
+                await asyncio.gather(self.ring.heartbeat_loop(), self._tick_loop(), self.gm.ping_loop())
         finally:
             self.discovery.close()
 
@@ -114,7 +122,7 @@ class Node:
 
     def _on_discover(self, msg: dict[str, Any], addr: Address) -> None:
         """Every server answers servers; only the leader answers clients."""
-        is_leader = self.ring.in_ring and self.leader is not None and self.leader.uuid == self.uuid
+        is_leader = self.is_leader()
         if msg.get("role") == "client" and not is_leader:
             return
         here = self.ring.msg(
@@ -133,7 +141,7 @@ class Node:
         return ring.msg(
             "STATUS", uuid=self.uuid, state=ring.state, port=ring.port,
             left=uid(ring.left), right=uid(ring.right), left2=uid(ring.left2), leader=uid(self.leader),
-            participant=self.election.participant, games=[], backups=[])
+            participant=self.election.participant, games=sorted(self.gm.games), backups=[])
 
     # ------------------------------------------------------------------ leader
 
@@ -144,6 +152,9 @@ class Node:
 
     def leader_info(self) -> NodeInfo | None:
         return self.leader
+
+    def is_leader(self) -> bool:
+        return self.ring.in_ring and self.leader is not None and self.leader.uuid == self.uuid
 
     def adopt_leader(self, leader: NodeInfo | None) -> None:
         """Leader announced in a heartbeat: adopted only if we have none and no
@@ -159,6 +170,8 @@ class Node:
         if not self.ring.in_ring:
             return
         self.ring.reset()
+        self.gm.drop_all()
+        self.lobbies.close()
         self.leader = None
         self.election = LcrElection(self.uuid)
         self.election_deadline = None
@@ -192,8 +205,8 @@ class Node:
         self._send_lcr(out, leader_node=msg.get("node"))
 
     def deliver_local(self, msg: dict[str, Any]) -> None:
-        """A ring message to ourselves (ring of one); only election messages do that."""
-        self.on_lcr_message(msg)
+        """A ring message to ourselves (ring of one), handled like one from the left."""
+        self._spawn(self._dispatch(msg, "local", None))
 
     def _send_lcr(self, out: list[Message], leader_node: dict[str, Any] | None) -> None:
         for kind, uid in out:
@@ -248,6 +261,15 @@ class Node:
         if kind == "RING_REPAIR":
             self._answer(conn, self.ring.on_ring_repair(msg))
             return
+        # Client messages (spec §6, §7.1); PONG only updates conn.last_seen.
+        if conn is not None and kind == "HELLO":
+            self.lobbies.on_hello(msg, conn)
+            return
+        if conn is not None and kind in CLIENT_MESSAGES:
+            self.gm.on_client_message(msg, conn)
+            return
+        if kind == "PONG":
+            return
         # Ring messages wait while our own JOIN or RING_REPAIR is in flight (see Ring.ready).
         await self.ring.ready.wait()
         if kind == "SET_LEFT":
@@ -258,6 +280,10 @@ class Node:
             self.ring.on_not_your_right(msg)
         elif kind in ("ELECTION", "LEADER"):
             self.on_lcr_message(msg)
+        elif kind == "LOBBY_OFFER":
+            self.lobbies.on_lobby_offer(msg)
+        elif kind == "GAME_ACCEPTED":
+            self.lobbies.on_game_accepted(msg)
         else:
             log.debug("ignoring %s from %s", kind, peer)
 
