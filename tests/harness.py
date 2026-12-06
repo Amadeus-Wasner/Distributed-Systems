@@ -114,26 +114,38 @@ class Cluster:
                 self.events.append(event)
                 self._cond.notify_all()
 
+    def _processes(self, node_uuid: str) -> list[psutil.Process]:
+        # On Windows a venv's python.exe is a launcher that runs the interpreter as a child.
+        try:
+            proc = psutil.Process(self.procs[node_uuid].pid)
+            return [proc, *proc.children(recursive=True)]
+        except psutil.NoSuchProcess:
+            return []
+
     def kill(self, node_uuid: str) -> None:
-        proc = self.procs[node_uuid]
-        proc.kill()
-        proc.wait(10)
+        """Crash the server: kill its process (tree) without any clean-up."""
+        for proc in self._processes(node_uuid):
+            try:
+                proc.kill()
+            except psutil.NoSuchProcess:
+                pass
+        self.procs[node_uuid].wait(10)
 
     def suspend(self, node_uuid: str) -> None:
-        psutil.Process(self.procs[node_uuid].pid).suspend()
+        for proc in self._processes(node_uuid):
+            proc.suspend()
 
     def resume(self, node_uuid: str) -> None:
-        psutil.Process(self.procs[node_uuid].pid).resume()
+        for proc in self._processes(node_uuid):
+            proc.resume()
 
     def close(self) -> None:
-        for proc in self.procs.values():
+        for node_uuid, proc in self.procs.items():
             if proc.poll() is None:
-                proc.kill()
-        for proc in self.procs.values():
-            try:
-                proc.wait(10)
-            except subprocess.TimeoutExpired:
-                pass
+                try:
+                    self.kill(node_uuid)
+                except subprocess.TimeoutExpired:
+                    pass
         for log_file in self._logs:
             log_file.close()
 
