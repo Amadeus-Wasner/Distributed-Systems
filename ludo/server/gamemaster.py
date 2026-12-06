@@ -10,18 +10,35 @@ after a reconnect. The GM remembers per player the last `seq` and its result:
 a duplicate gets the stored result again and changes nothing.
 
 `Session` below is the pure part: rules state, players, sequence numbers and
-the bot turns, without any I/O. It is unit-tested on its own.
+the bot turns, without any I/O. It is unit-tested on its own. `GameMaster`
+hosts the sessions of this server: one worker task per game executes the
+client operations, the bot turns and the timers one after the other, so the
+operations of one game never interleave (the per-game lock of spec §7.1).
+Assumptions: clients fail by crashing or going silent; a human player without
+a connected client is played by a bot until the client joins again with its
+token.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import random
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ludo.config import Timings
 from ludo.game import rules
 from ludo.game.bot import choose_move
 from ludo.game.rules import AWAIT_ROLL, FINISHED, GameState, RuleError
+from ludo.log import EventLog
+from ludo.net import Connection
+from ludo.server.ring import Ring
+
+log = logging.getLogger("ludo.gm")
+
+ENDED_KEEP = 10.0  # a finished game stays on its GM for this many seconds (spec §7.1)
 
 Dice = Callable[[], int]
 
@@ -134,3 +151,218 @@ class Session:
         else:
             raise RuleError(f"unknown operation {kind}")
         self.version += 1
+
+
+# ------------------------------------------------------------------ the GM (I/O)
+
+Item = tuple[dict[str, Any] | None, Connection | None]  # (message, connection); (None, None): re-plan
+
+
+@dataclass(eq=False)
+class Game:
+    """A hosted session with its client connections and timers."""
+
+    session: Session
+    inbox: asyncio.Queue[Item] = field(default_factory=asyncio.Queue)  # work for the worker task
+    conns: dict[int, Connection] = field(default_factory=dict)  # player_id -> client connection
+    confirmed_version: int | None = None  # the latest version the clients may see
+    started: bool = False  # False: still waiting for the human players to join
+    start_deadline: float = 0.0
+    orphan_deadline: float | None = None  # drop the game if no human has joined by then
+    end_deadline: float | None = None  # finished: delete the game then
+    task: asyncio.Task[None] | None = None
+
+
+class GameMaster:
+    """The games hosted by this server and their clients (spec §7.1)."""
+
+    def __init__(self, ring: Ring, events: EventLog, timings: Timings) -> None:
+        self.ring = ring
+        self.events = events
+        self.timings = timings
+        self.games: dict[str, Game] = {}
+        self._random = random.SystemRandom()  # the dice are rolled on the GM only
+
+    @property
+    def free(self) -> bool:
+        """A server accepts a game offer only if it hosts no game (spec §2)."""
+        return not self.games
+
+    def create(self, game_id: str, players: list[dict[str, Any]]) -> None:
+        """Host a new game that we accepted (spec §6)."""
+        game = Game(Session.new(game_id, players))
+        game.orphan_deadline = self._now() + self.timings.orphan_timeout
+        self._start(game)
+
+    def drop_all(self) -> None:
+        """We left the ring (spec §5.5): drop all games; their clients find the new GM."""
+        games = list(self.games.values())
+        self.games.clear()
+        for game in games:
+            if game.task is not None:
+                game.task.cancel()
+            self._close_clients(game)
+
+    def on_client_message(self, msg: dict[str, Any], conn: Connection) -> None:
+        """JOIN_GAME, ROLL or MOVE: queued for the worker of the game."""
+        game = self.games.get(msg["game_id"])
+        if game is None:
+            conn.send(self._msg("ERROR", game_id=msg["game_id"], error="unknown game"))
+            return
+        game.inbox.put_nowait((msg, conn))
+
+    async def ping_loop(self) -> None:
+        """PING every client every client_timeout / 3; close silent connections (spec §7.1)."""
+        while True:
+            await asyncio.sleep(self.timings.client_timeout / 3)
+            now = self._now()
+            for game in list(self.games.values()):
+                for conn in list(game.conns.values()):
+                    if now - conn.last_seen > self.timings.client_timeout:
+                        conn.close()  # the player becomes absent, see _disconnected
+                    else:
+                        conn.send(self._msg("PING"))
+
+    # ------------------------------------------------------------ worker
+
+    def _start(self, game: Game) -> None:
+        game.start_deadline = self._now() + self.timings.client_timeout
+        self.games[game.session.game_id] = game
+        game.task = asyncio.create_task(self._work(game))
+        game.task.add_done_callback(self._worker_done)
+
+    async def _work(self, game: Game) -> None:
+        """Execute everything that changes the game, one item after the other."""
+        await self._commit(game)
+        while True:
+            delay, timer = self._next_timer(game)
+            try:
+                if game.inbox.empty():
+                    msg, conn = await asyncio.wait_for(game.inbox.get(), max(delay, 0))
+                else:
+                    msg, conn = game.inbox.get_nowait()
+            except TimeoutError:
+                if not await self._on_timer(game, timer):
+                    return
+                continue
+            if msg is not None and conn is not None:
+                await self._handle(game, msg, conn)
+
+    def _next_timer(self, game: Game) -> tuple[float, str]:
+        """Seconds until the next timer of the game fires, and which timer it is."""
+        now = self._now()
+        if game.end_deadline is not None:
+            return game.end_deadline - now, "end"
+        timers = []
+        if game.orphan_deadline is not None:
+            timers.append((game.orphan_deadline - now, "orphan"))
+        if not game.started:
+            timers.append((game.start_deadline - now, "start"))
+        elif game.session.bot_turn():
+            timers.append((self.timings.bot_delay, "bot"))
+        else:
+            timers.append((self.timings.turn_timeout, "bot"))  # a present human is idle: one bot step
+        return min(timers)
+
+    async def _on_timer(self, game: Game, timer: str) -> bool:
+        """Returns False if the game was removed."""
+        session = game.session
+        if timer in ("end", "orphan"):
+            if timer == "orphan":
+                log.info("game %s: no human player joined, dropping it", session.game_id)
+            self._remove(game)
+            return False
+        if timer == "start":
+            game.started = True  # absent humans are played by bots from now on
+        else:
+            session.bot_step(self._roll)
+            await self._commit(game)
+        return True
+
+    async def _handle(self, game: Game, msg: dict[str, Any], conn: Connection) -> None:
+        session = game.session
+        if msg["type"] == "JOIN_GAME":
+            self._join(game, msg, conn)
+            return
+        player = next((session.players[pid] for pid, c in game.conns.items() if c is conn), None)
+        seq = msg.get("seq")
+        if player is None or not isinstance(seq, int):
+            conn.send(self._msg("ERROR", game_id=session.game_id, error="join first; seq must be an integer"))
+            return
+        version = session.version
+        result = session.operate(player, msg["type"], seq, msg.get("piece"), self._roll)
+        if result is None:
+            return  # an old operation
+        if session.version != version:
+            await self._commit(game)
+        conn.send(self._msg("RESULT", game_id=session.game_id, **result))
+
+    def _join(self, game: Game, msg: dict[str, Any], conn: Connection) -> None:
+        """JOIN_GAME{token}: bind the connection to the player (also a reconnect)."""
+        session = game.session
+        player = session.player_for_token(msg.get("token"))
+        if player is None:
+            conn.send(self._msg("ERROR", game_id=session.game_id, error="invalid token"))
+            return
+        pid = player.player_id
+        old = game.conns.get(pid)
+        game.conns[pid] = conn
+        conn.on_close.append(lambda c: self._disconnected(game, pid, c))
+        if old is not None and old is not conn:
+            old.close()
+        game.orphan_deadline = None
+        if not player.present:
+            player.present = True
+            self.events.emit("player_present", game_id=session.game_id, player=pid)
+        if all(p.present for p in session.players if p.human):
+            game.started = True
+        conn.send(self._state(game))
+
+    def _disconnected(self, game: Game, pid: int, conn: Connection) -> None:
+        if self.games.get(game.session.game_id) is not game or game.conns.get(pid) is not conn:
+            return  # the game is gone, or the player is connected again on another connection
+        del game.conns[pid]
+        game.session.players[pid].present = False
+        self.events.emit("player_absent", game_id=game.session.game_id, player=pid)
+        game.inbox.put_nowait((None, None))  # re-plan: a bot plays for the player
+
+    async def _commit(self, game: Game) -> None:
+        """The session is new or has changed: tell the clients."""
+        session = game.session
+        game.confirmed_version = session.version
+        state = self._state(game)
+        for conn in list(game.conns.values()):
+            conn.send(state)
+        if session.finished and game.end_deadline is None:
+            game.end_deadline = self._now() + ENDED_KEEP
+            self.events.emit("game_finished", game_id=session.game_id, winner=session.state.winner)
+
+    def _remove(self, game: Game) -> None:
+        self.games.pop(game.session.game_id, None)
+        self._close_clients(game)
+
+    @staticmethod
+    def _close_clients(game: Game) -> None:
+        for conn in list(game.conns.values()):
+            conn.close()
+
+    @staticmethod
+    def _worker_done(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            log.error("game worker failed", exc_info=task.exception())
+
+    # ----------------------------------------------------------- helpers
+
+    def _state(self, game: Game) -> dict[str, Any]:
+        session = game.session
+        return self._msg("STATE", game_id=session.game_id, version=session.version, state=session.view())
+
+    def _msg(self, type_: str, **fields: Any) -> dict[str, Any]:
+        return {"type": type_, "cluster": self.ring.cluster, **fields}
+
+    def _roll(self) -> int:
+        return self._random.randint(1, 6)
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
