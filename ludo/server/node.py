@@ -2,7 +2,7 @@
 
 The Node owns the parts of one server and connects them:
 - discovery.py: UDP broadcast discovery of other servers (R-1),
-- ring.py: ring membership.
+- ring.py: ring membership: join and heartbeats.
 It dispatches every incoming message to the part that is responsible for it.
 """
 
@@ -12,18 +12,16 @@ import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine
 from typing import Any
 
 from ludo.config import Config
 from ludo.log import EventLog
 from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, encode, observe_hosts, read_message
 from ludo.server.discovery import Address, Discovery, Here, decide
-from ludo.server.ring import Ring
+from ludo.server.ring import Reply, Ring
 
 log = logging.getLogger("ludo.node")
-
-Reply = Callable[[dict[str, Any]], None]
 
 
 class Node:
@@ -36,7 +34,7 @@ class Node:
         self.discovery = Discovery(
             config.cluster, self.uuid, config.discovery_port, config.broadcast,
             listen=True, on_datagram=self.on_datagram)
-        self.ring = Ring(self.uuid, config.cluster, self.timings, self.events)
+        self.ring = Ring(self.uuid, config.cluster, self.timings, self.events, owner=self)
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # ----------------------------------------------------------------- lifecycle
@@ -49,7 +47,7 @@ class Node:
         self._spawn(self.enter_ring())
         try:
             async with server:
-                await asyncio.Event().wait()  # run until cancelled (Ctrl-C)
+                await self.ring.heartbeat_loop()  # runs until cancelled (Ctrl-C)
         finally:
             self.discovery.close()
 
@@ -75,7 +73,12 @@ class Node:
             latest = {msg["from"]: Here.from_message(msg, addr[0]) for msg, addr in replies}
             action, target = decide(list(latest.values()), self.uuid)
             if action == "join":
-                await asyncio.sleep(1.0)  # joining follows in milestone m3-ring
+                assert target is not None
+                ack = await self.ring.join(NodeInfo(target.uuid, target.host, target.port))
+                if ack is not None:
+                    if ack.get("leader"):
+                        self.set_leader(NodeInfo.from_dict(ack["leader"]))
+                    return
             elif action == "wait":
                 await asyncio.sleep(1.0)  # a discovering server with a higher UUID founds the ring
             else:
@@ -120,6 +123,14 @@ class Node:
             self.events.emit("leader_elected", leader=leader.uuid)
         self.leader = leader
 
+    def leader_info(self) -> NodeInfo | None:
+        return self.leader
+
+    def adopt_leader(self, leader: NodeInfo | None) -> None:
+        """Leader announced in a heartbeat: adopted only if we have none (spec §5.3)."""
+        if self.leader is None and leader is not None:
+            self.set_leader(leader)
+
     # --------------------------------------------------------------------- TCP
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -141,4 +152,27 @@ class Node:
         if msg.get("cluster") != self.config.cluster:
             return
         observe_hosts(msg, peer)
-        log.debug("ignoring %s from %s", msg["type"], peer)
+        try:
+            await self._dispatch(msg, peer, reply)
+        except (KeyError, TypeError, ValueError) as exc:
+            log.warning("bad %s message from %s: %r", msg.get("type"), peer, exc)
+
+    async def _dispatch(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None:
+        kind = msg["type"]
+        # Requests on short-lived connections are answered at once from the current state.
+        if kind == "JOIN":
+            self._answer(reply, self.ring.on_join(msg, peer))
+            return
+        # Ring messages wait while our own JOIN is in flight (see Ring.ready).
+        await self.ring.ready.wait()
+        if kind == "SET_LEFT":
+            self.ring.on_set_left(msg)
+        elif kind == "HEARTBEAT":
+            self._answer(reply, self.ring.on_heartbeat(msg))
+        else:
+            log.debug("ignoring %s from %s", kind, peer)
+
+    @staticmethod
+    def _answer(reply: Reply | None, msg: dict[str, Any] | None) -> None:
+        if reply is not None and msg is not None:
+            reply(msg)

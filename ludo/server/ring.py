@@ -1,37 +1,68 @@
-"""Ring membership of one server (spec §3, §5.1).
+"""Ring membership of one server (spec §3, §5.1-§5.3).
 
 Concept (lecture 12): a logical unidirectional ring. Each server knows only
 itself, its `left` (predecessor) and `right` (successor), `left2` (its left's
-left) and the leader. There is no list of servers anywhere. Ring messages
-always travel to the right.
+left, learned from heartbeats) and the leader. There is no list of servers
+anywhere. Ring messages always travel to the right, over one persistent FIFO
+TCP link per server.
+
+Concept (lecture 14): heartbeats. Every server sends a heartbeat to its right
+every `hb_interval`; the receiver accepts heartbeats only from its current left.
+Assumptions: reliable FIFO channels between live processes (TCP).
 """
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from collections.abc import Callable
+from typing import Any, Protocol
 
 from ludo.config import Timings
 from ludo.log import EventLog
-from ludo.protocol import NodeInfo
+from ludo.net import Link, request
+from ludo.protocol import NodeInfo, observe_hosts
 
 IN_RING = "in_ring"
 DISCOVERING = "discovering"
 
+Reply = Callable[[dict[str, Any]], None]
+
+
+class RingOwner(Protocol):
+    """What the ring needs from the node that owns it."""
+
+    def leader_info(self) -> NodeInfo | None: ...
+
+    def adopt_leader(self, leader: NodeInfo | None) -> None: ...
+
+    async def on_tcp_message(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None: ...
+
 
 class Ring:
-    """The neighbour state of this server and the protocols that change it."""
+    """The neighbour state of this server and the protocols that change it.
 
-    def __init__(self, uuid: str, cluster: str, timings: Timings, events: EventLog) -> None:
+    `ready` is cleared while this server's own JOIN request is in flight.
+    Ring messages from other connections wait for it, so they are applied to
+    the new neighbour state. Example: the first heartbeat of our new left can
+    arrive before the JOIN_ACK that tells us who our left is.
+    """
+
+    def __init__(self, uuid: str, cluster: str, timings: Timings, events: EventLog, owner: RingOwner) -> None:
         self.uuid = uuid
         self.cluster = cluster
         self.timings = timings
         self.events = events
+        self.owner = owner
         self.port = 0  # TCP listening port, set when the server has started
         self.my_host: str | None = None  # our address as seen by others, once learned
         self.state = DISCOVERING
         self.left: NodeInfo | None = None
         self.right: NodeInfo | None = None
         self.left2: NodeInfo | None = None
+        self.last_hb = 0.0  # when the last heartbeat from left arrived (loop time)
+        self.link: Link | None = None  # persistent link to right
+        self.ready = asyncio.Event()
+        self.ready.set()
 
     @property
     def in_ring(self) -> bool:
@@ -40,13 +71,124 @@ class Ring:
     def me(self) -> NodeInfo:
         return NodeInfo(self.uuid, self.my_host, self.port)
 
+    def is_me(self, node: NodeInfo | None) -> bool:
+        return node is not None and node.uuid == self.uuid
+
     def msg(self, type_: str, **fields: Any) -> dict[str, Any]:
         """A server message with type, cluster and sender."""
         return {"type": type_, "cluster": self.cluster, "from": self.uuid, **fields}
 
+    # ------------------------------------------------------ neighbour pointers
+
+    def _set_left(self, node: NodeInfo) -> None:
+        self.left, self.left2 = node, None  # left2 is unknown until the first heartbeat
+        self.last_hb = asyncio.get_running_loop().time()
+
+    def _set_right(self, node: NodeInfo) -> None:
+        """A new right gets a new link; the old link and its queue are discarded."""
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        self.right = node
+        if not self.is_me(node):
+            self.link = Link(node, self._on_link_message, self._on_link_connected,
+                             retry_delay=self.timings.hb_interval / 2,
+                             connect_timeout=self.timings.request_timeout)
+
+    def _emit_neighbours(self) -> None:
+        assert self.left is not None and self.right is not None
+        self.events.emit("neighbours", left=self.left.uuid, right=self.right.uuid)
+
+    def _on_link_connected(self, own_host: str) -> None:
+        self.my_host = own_host  # the address our right neighbour sees
+
+    async def _on_link_message(self, msg: dict[str, Any], peer: str) -> None:
+        await self.owner.on_tcp_message(msg, peer, None)  # replies of our right neighbour
+
+    def send(self, msg: dict[str, Any]) -> None:
+        """Send a ring message to the right neighbour."""
+        if self.link is not None:
+            self.link.send(msg)
+
+    # -------------------------------------------------------- found and join
+
     def found(self) -> None:
         """Found a one-node ring: left = right = me (spec §5.1 step 5)."""
-        self.left = self.right = self.me()
-        self.left2 = None
         self.state = IN_RING
+        self._set_left(self.me())
+        self._set_right(self.me())
         self.events.emit("ring_founded")
+
+    async def join(self, target: NodeInfo) -> dict[str, Any] | None:
+        """Ask `target` to insert us as its right (spec §5.2). Returns the JOIN_ACK or None."""
+        self.ready.clear()
+        try:
+            join = self.msg("JOIN", node=self.me().to_dict())
+            reply = await request(target, join, self.timings.request_timeout)
+            if reply is None or reply.get("type") != "JOIN_ACK":
+                return None
+            observe_hosts(reply, target.host)
+            self.my_host = reply["your_host"]
+            left, right = NodeInfo.from_dict(reply["left"]), NodeInfo.from_dict(reply["right"])
+            self.state = IN_RING
+            self._set_left(left)
+            self._set_right(right)
+            # First message on the new link, so our right learns its new left
+            # before our first heartbeat arrives (FIFO).
+            self.send(self.msg("SET_LEFT", node=self.me().to_dict()))
+            self.events.emit("joined_ring", left=left.uuid, right=right.uuid)
+            self._emit_neighbours()
+            return reply
+        finally:
+            self.ready.set()
+
+    def on_join(self, msg: dict[str, Any], peer: str) -> dict[str, Any]:
+        """Insert the joiner N between us (P) and our right R (spec §5.2 steps 1-3).
+
+        The handler does not await, so asyncio runs it without interruption:
+        joins are handled one at a time.
+        """
+        joiner = NodeInfo.from_dict(msg["node"])
+        if not self.in_ring or not self.ready.is_set():
+            return self.msg("JOIN_REJECT", reason="not in the ring")
+        assert self.left is not None and self.right is not None
+        if joiner.uuid in (self.left.uuid, self.right.uuid):
+            # It left the ring but we still see it as a neighbour; the ring repairs first.
+            return self.msg("JOIN_REJECT", reason="stale neighbour")
+        old_right = self.right
+        self._set_right(joiner)
+        if self.is_me(old_right):  # one-node ring: the joiner is also our left
+            self._set_left(joiner)
+        self._emit_neighbours()
+        leader = self.owner.leader_info()
+        return self.msg("JOIN_ACK", left=self.me().to_dict(), right=old_right.to_dict(),
+                        leader=leader.to_dict() if leader else None, your_host=peer)
+
+    def on_set_left(self, msg: dict[str, Any]) -> None:
+        """A joiner was inserted before us and announces itself as our new left."""
+        node = NodeInfo.from_dict(msg["node"])
+        if not self.in_ring or (self.left is not None and self.left.uuid == node.uuid):
+            return
+        self._set_left(node)
+        self._emit_neighbours()
+
+    # ------------------------------------------------------------- heartbeats
+
+    async def heartbeat_loop(self) -> None:
+        """Every hb_interval send HEARTBEAT{node, left, leader} to the right (spec §5.3)."""
+        while True:
+            if self.in_ring and self.right is not None and not self.is_me(self.right):
+                assert self.left is not None
+                leader = self.owner.leader_info()
+                self.send(self.msg("HEARTBEAT", node=self.me().to_dict(), left=self.left.to_dict(),
+                                   leader=leader.to_dict() if leader else None))
+            await asyncio.sleep(self.timings.hb_interval)
+
+    def on_heartbeat(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Accept a heartbeat only from our left; otherwise answer NOT_YOUR_RIGHT."""
+        if not self.in_ring or self.left is None or msg["from"] != self.left.uuid:
+            return self.msg("NOT_YOUR_RIGHT")
+        self.last_hb = asyncio.get_running_loop().time()
+        self.left2 = NodeInfo.from_dict(msg["left"]) if msg.get("left") else None
+        self.owner.adopt_leader(NodeInfo.from_dict(msg["leader"]) if msg.get("leader") else None)
+        return None
