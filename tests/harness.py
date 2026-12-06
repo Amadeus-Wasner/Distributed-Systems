@@ -7,10 +7,15 @@ from stdout; tests synchronise on events (`wait_for`) or on the ring state
 reported by STATUS (`wait_ring`), never on fixed sleeps. Human-readable server
 logs go to one file per server in the test's temporary directory.
 `close()` kills every process, also when the test failed.
+
+Clients run in the test process: `Clients` runs `ClientCore` instances on an
+asyncio event loop in a background thread, so tests can inspect everything a
+client saw (e.g. its sequence of STATE messages, see `check_history`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -26,8 +31,13 @@ from typing import Any
 
 import psutil
 
+from ludo.client.core import ClientCore
+from ludo.config import FAST
+from ludo.game import rules
+
 REPO = Path(__file__).resolve().parent.parent
 BROADCAST = "127.255.255.255"
+CLIENT_TIMEOUT = FAST.client_timeout
 
 Event = dict[str, Any]
 Status = dict[str, dict[str, Any]]
@@ -212,3 +222,149 @@ class Cluster:
                 return status
             if time.monotonic() > deadline:
                 raise AssertionError(f"ring not consistent after {timeout} s: {problem}")
+
+
+# --------------------------------------------------------------------- clients
+
+ClientEvent = tuple[str, dict[str, Any]]
+
+
+class TestClient:
+    """A `ClientCore` running in the clients' event loop thread. Records every event;
+    with `bot=True` it plays its own turns like `--bot` after `delay` seconds."""
+
+    __test__ = False  # not a pytest test class
+
+    def __init__(self, clients: Clients, name: str, bot: bool, delay: float) -> None:
+        self.core = ClientCore(name, cluster=clients.cluster.name, discovery_port=clients.cluster.port,
+                               broadcast=[BROADCAST], client_timeout=CLIENT_TIMEOUT)
+        self.bot = bot
+        self.delay = delay
+        self.events: list[ClientEvent] = []
+        self._cond = threading.Condition()
+        self._loop = clients.loop
+
+        async def spawn() -> asyncio.Task[None]:
+            return asyncio.create_task(self._main())
+
+        self._task = asyncio.run_coroutine_threadsafe(spawn(), self._loop).result(10)
+
+    async def _main(self) -> None:
+        changed = asyncio.Event()
+        tasks = [asyncio.create_task(self._record(changed))]
+        if self.bot:
+            tasks.append(asyncio.create_task(self._play(changed)))
+        try:
+            await self.core.run()
+            while not self.core.events.empty():  # events the recorder has not taken yet
+                self._add(self.core.events.get_nowait())
+            self._add(("done", {}))
+        except Exception as exc:
+            self._add(("crashed", {"error": repr(exc)}))
+            raise
+        finally:
+            for task in tasks:
+                task.cancel()
+
+    async def _record(self, changed: asyncio.Event) -> None:
+        while True:
+            event = await self.core.events.get()
+            self._add(event)
+            changed.set()
+
+    async def _play(self, changed: asyncio.Event) -> None:
+        while True:
+            await changed.wait()
+            changed.clear()
+            await asyncio.sleep(self.delay)
+            self.core.bot_action()
+
+    def _add(self, event: ClientEvent) -> None:
+        with self._cond:
+            self.events.append(event)
+            self._cond.notify_all()
+
+    def find(self, kind: str, where: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
+        with self._cond:
+            return [m for k, m in self.events if k == kind and (where is None or where(m))]
+
+    def wait_for(self, kind: str, where: Callable[[dict[str, Any]], bool] | None = None,
+                 timeout: float = 20) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                found = self.find(kind, where)
+                if found:
+                    return found[0]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    tail = [k for k, _ in self.events[-10:]]
+                    raise AssertionError(f"{self.core.name}: timeout waiting for {kind}; last events: {tail}")
+                self._cond.wait(remaining)
+
+    def states(self) -> list[dict[str, Any]]:
+        """Every STATE message this client received, in order."""
+        return self.find("state")
+
+    def stop(self) -> None:
+        """Stop the client abruptly: its connections are closed, like a crash."""
+        async def cancel() -> None:
+            self._task.cancel()
+            await asyncio.wait([self._task])
+
+        asyncio.run_coroutine_threadsafe(cancel(), self._loop).result(10)
+
+
+class Clients:
+    """In-process clients of one cluster, on one asyncio event loop in a background thread."""
+
+    def __init__(self, cluster: Cluster) -> None:
+        self.cluster = cluster
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self._thread.start()
+        self.started: list[TestClient] = []
+
+    def start(self, name: str, bot: bool = True, delay: float = 0.05) -> TestClient:
+        client = TestClient(self, name, bot, delay)
+        self.started.append(client)
+        return client
+
+    def close(self) -> None:
+        for client in self.started:
+            client.stop()
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(10)
+        self.loop.close()
+
+
+def check_history(clients: list[TestClient]) -> None:
+    """Assert what the clients saw is one consistent game history (spec §13):
+    - every client saw non-decreasing versions,
+    - all STATEs with the same version are equal,
+    - from version v to v+1 the state changed by exactly the action in `last`,
+    - every client operation (player, seq) was executed at most once."""
+    by_version: dict[int, dict[str, Any]] = {}
+    for client in clients:
+        versions = [s["version"] for s in client.states()]
+        assert versions == sorted(versions), f"{client.core.name} saw a version decrease: {versions}"
+        for s in client.states():
+            game = {k: v for k, v in s["state"].items() if k != "players"}
+            assert by_version.setdefault(s["version"], game) == game, f"two different states at version {s['version']}"
+    executed = set()
+    for version in sorted(by_version):
+        last = by_version[version]["last"]
+        if last is not None and last["seq"] is not None:
+            key = (last["player"], last["seq"])
+            assert key not in executed, f"operation {key} executed twice"
+            executed.add(key)
+        before = by_version.get(version - 1)
+        if before is None:
+            continue
+        state = rules.from_dict(before)
+        if last["action"] == "roll":
+            state = rules.apply_roll(state, last["value"])
+        else:
+            state = rules.apply_move(state, last["piece"])
+        expected = rules.to_dict(state)
+        assert {k: by_version[version][k] for k in expected} == expected, f"invalid step to version {version}"
