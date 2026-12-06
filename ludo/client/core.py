@@ -1,0 +1,192 @@
+"""Client core (spec §9): everything a player program needs, without terminal I/O.
+
+The client finds the leader by UDP broadcast (R-1, lecture 04), says HELLO in
+its lobby, waits for GAME_ASSIGNED and then plays against the game master of
+its game over TCP. The terminal client and the web adapter only read `events`
+and call `roll()` and `move()`.
+
+Concept (lecture 05/06): at-most-once requests. Every operation gets a new
+sequence number `seq`; the GM executes each `seq` at most once.
+
+Events on the `events` queue, as (kind, message): "lobby" (LOBBY_STATUS),
+"assigned" (the assignment), "state" (STATE), "result" (RESULT), "error"
+(ERROR or a local problem).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+from ludo.game import rules
+from ludo.game.bot import choose_move
+from ludo.protocol import MAX_LINE, ProtocolError, encode, read_message
+from ludo.server.discovery import Discovery
+
+Address = tuple[str, int]
+Event = tuple[str, dict[str, Any]]
+
+
+class ClientCore:
+    def __init__(self, name: str, *, cluster: str = "ludo", discovery_port: int = 50555,
+                 broadcast: Sequence[str] = (), client_timeout: float = 10.0) -> None:
+        self.name = name
+        self.cluster = cluster
+        self.client_timeout = client_timeout
+        self.discovery = Discovery(cluster, "client-" + uuid.uuid4().hex, discovery_port, broadcast, listen=False)
+        self.events: asyncio.Queue[Event] = asyncio.Queue()
+        self.assignment: dict[str, Any] | None = None  # game_id, player_id, color, token, gm
+        self.view: dict[str, Any] | None = None  # `state` of the latest STATE
+        self.version = -1
+        self.pending: dict[str, Any] | None = None  # the operation sent and not yet confirmed
+        self._seq = 0
+        self._writer: asyncio.StreamWriter | None = None
+
+    @property
+    def player_id(self) -> int | None:
+        return self.assignment["player_id"] if self.assignment else None
+
+    # ------------------------------------------------------------ public API
+
+    async def run(self) -> None:
+        """Play one game: lobby, assignment, game. Returns when the game is over."""
+        await self.discovery.start()
+        try:
+            await self._lobby()
+            await self._play()
+        finally:
+            self.discovery.close()
+
+    def roll(self) -> bool:
+        return self._operate("ROLL")
+
+    def move(self, piece: int) -> bool:
+        return self._operate("MOVE", piece=piece)
+
+    def bot_action(self) -> bool:
+        """If it is our turn and nothing is pending, roll or move as the bot would (`--bot`)."""
+        if self.view is None or self.pending is not None:
+            return False
+        state = rules.from_dict(self.view)
+        if state.phase == rules.FINISHED or state.turn != self.player_id:
+            return False
+        if state.phase == rules.AWAIT_ROLL:
+            return self.roll()
+        return self.move(choose_move(state))
+
+    def _operate(self, kind: str, **fields: Any) -> bool:
+        """Send an operation with the next seq; only one operation may be pending."""
+        if self.assignment is None or self.pending is not None:
+            return False
+        self._seq += 1
+        self.pending = self._msg(kind, game_id=self.assignment["game_id"], seq=self._seq, **fields)
+        self._send(self.pending)
+        return True
+
+    # ----------------------------------------------------------------- lobby
+
+    async def _lobby(self) -> None:
+        """Find the leader and wait in its lobby for GAME_ASSIGNED (spec §6)."""
+        while True:
+            host, port = await self._find_leader()
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(host, port, limit=MAX_LINE), self.client_timeout)
+            except (OSError, TimeoutError):
+                continue
+            try:
+                writer.write(encode(self._msg("HELLO", name=self.name, human=True)))
+                while (msg := await read_message(reader)) is not None:
+                    if msg["type"] == "LOBBY_STATUS":
+                        self._publish("lobby", msg)
+                    elif msg["type"] == "GAME_ASSIGNED":
+                        self._assigned(msg, host)
+                        return
+                    elif msg["type"] == "ERROR":
+                        self._publish("error", msg)
+            except (OSError, ProtocolError):
+                pass
+            finally:
+                writer.close()
+            # The leader crashed or is no longer the leader: find the leader again.
+
+    async def _find_leader(self) -> Address:
+        """Broadcast DISCOVER{role: client} every second until the leader answers."""
+        request = self._msg("DISCOVER", role="client", **{"from": self.discovery.uuid})
+        while True:
+            replies = await self.discovery.collect(request, "HERE", rounds=1, interval=1.0, first_only=True)
+            for msg, addr in replies:
+                if msg.get("role") == "leader":
+                    return addr[0], int(msg["port"])
+
+    def _assigned(self, msg: dict[str, Any], leader_host: str) -> None:
+        gm = dict(msg["gm"])
+        gm["host"] = gm.get("host") or leader_host  # null host: the GM is the leader itself
+        self.assignment = {"game_id": msg["game_id"], "player_id": msg["player_id"],
+                           "color": msg["color"], "token": msg["token"], "gm": gm}
+        self._publish("assigned", self.assignment)
+
+    # ------------------------------------------------------------------ game
+
+    async def _play(self) -> None:
+        assert self.assignment is not None
+        gm = self.assignment["gm"]
+        if not await self._session((gm["host"], gm["port"])):
+            self._publish("error", {"error": "lost the connection to the game master"})
+
+    async def _session(self, target: Address) -> bool:
+        """One connection to a GM: JOIN_GAME, then play. True when the game is finished."""
+        assert self.assignment is not None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(*target, limit=MAX_LINE), self.client_timeout)
+        except (OSError, TimeoutError):
+            return False
+        self._writer = writer
+        try:
+            self._send(self._msg("JOIN_GAME", game_id=self.assignment["game_id"], token=self.assignment["token"]))
+            while True:
+                async with asyncio.timeout(self.client_timeout):  # the GM pings us regularly
+                    msg = await read_message(reader)
+                if msg is None:
+                    return False
+                if msg["type"] == "PING":
+                    self._send(self._msg("PONG"))
+                elif msg["type"] == "STATE":
+                    self._on_state(msg)
+                    if self.view is not None and self.view["phase"] == rules.FINISHED:
+                        return True
+                elif msg["type"] == "RESULT":
+                    if self.pending is not None and msg.get("seq") == self.pending["seq"]:
+                        self.pending = None
+                    self._publish("result", msg)
+                elif msg["type"] == "ERROR":
+                    self._publish("error", msg)
+        except (OSError, TimeoutError, ProtocolError):
+            return False
+        finally:
+            self._writer = None
+            writer.close()
+
+    def _on_state(self, msg: dict[str, Any]) -> None:
+        self.view, self.version = msg["state"], msg["version"]
+        me = self.view["players"][self.player_id]
+        self._seq = max(self._seq, me["last_seq"])  # continue after the last executed seq
+        self._publish("state", msg)
+
+    # --------------------------------------------------------------- helpers
+
+    def _send(self, msg: dict[str, Any]) -> None:
+        if self._writer is not None:
+            try:
+                self._writer.write(encode(msg))
+            except (OSError, RuntimeError):
+                pass  # the connection is broken; the read loop notices it
+
+    def _msg(self, type_: str, **fields: Any) -> dict[str, Any]:
+        return {"type": type_, "cluster": self.cluster, **fields}
+
+    def _publish(self, kind: str, msg: dict[str, Any]) -> None:
+        self.events.put_nowait((kind, msg))
