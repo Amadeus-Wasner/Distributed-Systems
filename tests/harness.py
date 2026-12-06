@@ -113,6 +113,25 @@ class Cluster:
         threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
         return node_uuid
 
+    def start_client(self, name: str, *args: str) -> subprocess.Popen[bytes]:
+        """Start a terminal client process `python -m ludo.client`; kill it with kill(f"client-{name}").
+        Its output goes to a log file, see client_output."""
+        cmd = [sys.executable, "-m", "ludo.client", "--name", name, "--broadcast", BROADCAST,
+               "--discovery-port", str(self.port), "--cluster", self.name,
+               "--client-timeout", str(CLIENT_TIMEOUT), *args]
+        log_file = open(self.log_dir / f"client-{name}-{len(self._logs)}.log", "wb")  # noqa: SIM115
+        self._logs.append(log_file)
+        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+        proc = subprocess.Popen(cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=log_file,
+                                stderr=subprocess.STDOUT, env=env)
+        self.procs[f"client-{name}"] = proc
+        return proc
+
+    def client_output(self, name: str) -> str:
+        """Everything the client processes called `name` printed so far."""
+        return "".join(path.read_text(encoding="utf-8", errors="replace")
+                       for path in sorted(self.log_dir.glob(f"client-{name}-*.log")))
+
     def _read_events(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -250,10 +269,9 @@ class TestClient:
         self._task = asyncio.run_coroutine_threadsafe(spawn(), self._loop).result(10)
 
     async def _main(self) -> None:
-        changed = asyncio.Event()
-        tasks = [asyncio.create_task(self._record(changed))]
+        tasks = [asyncio.create_task(self._record())]
         if self.bot:
-            tasks.append(asyncio.create_task(self._play(changed)))
+            tasks.append(asyncio.create_task(self.core.autoplay(self.delay)))
         try:
             await self.core.run()
             while not self.core.events.empty():  # events the recorder has not taken yet
@@ -266,18 +284,9 @@ class TestClient:
             for task in tasks:
                 task.cancel()
 
-    async def _record(self, changed: asyncio.Event) -> None:
+    async def _record(self) -> None:
         while True:
-            event = await self.core.events.get()
-            self._add(event)
-            changed.set()
-
-    async def _play(self, changed: asyncio.Event) -> None:
-        while True:
-            await changed.wait()
-            changed.clear()
-            await asyncio.sleep(self.delay)
-            self.core.bot_action()
+            self._add(await self.core.events.get())
 
     def _add(self, event: ClientEvent) -> None:
         with self._cond:
