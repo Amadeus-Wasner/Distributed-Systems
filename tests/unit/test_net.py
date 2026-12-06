@@ -1,7 +1,7 @@
 import asyncio
 import socket
 
-from ludo.net import Link, request
+from ludo.net import Connection, Link, request
 from ludo.protocol import MAX_LINE, NodeInfo, encode, read_message
 
 
@@ -59,5 +59,37 @@ def test_link_delivers_in_fifo_order_and_passes_replies_back():
         assert [m["seq"] for m in received] == list(range(20))
         assert replies == [(i, "127.0.0.1") for i in range(20)]
         assert connected == ["127.0.0.1"]
+
+    asyncio.run(run())
+
+
+def test_connection_sends_and_runs_close_callbacks_once():
+    async def run():
+        closed = []
+        accepted = asyncio.Event()
+        conns = []
+
+        async def handle(reader, writer):
+            conn = Connection(writer)
+            conn.on_close.append(closed.append)
+            conns.append(conn)
+            accepted.set()
+            conn.send({"type": "PING"})
+            await read_message(reader)  # until the client closes
+            conn.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0, limit=MAX_LINE)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port, limit=MAX_LINE)
+            assert await read_message(reader) == {"type": "PING"}
+            await accepted.wait()
+            writer.close()
+            while not closed:
+                await asyncio.sleep(0.01)
+            conn = conns[0]
+            conn.close()
+            conn.send({"type": "PING"})  # ignored after close
+        assert closed == [conn] and conn.closed and conn.peer == "127.0.0.1"
 
     asyncio.run(run())

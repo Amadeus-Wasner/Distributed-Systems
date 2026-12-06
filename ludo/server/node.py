@@ -20,10 +20,11 @@ from typing import Any
 
 from ludo.config import Config
 from ludo.log import EventLog
-from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, encode, observe_hosts, read_message
+from ludo.net import Connection
+from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, observe_hosts, read_message
 from ludo.server.discovery import Address, Discovery, Here, decide
 from ludo.server.election import LcrElection, Message
-from ludo.server.ring import Reply, Ring
+from ludo.server.ring import Ring
 
 log = logging.getLogger("ludo.node")
 
@@ -217,43 +218,42 @@ class Node:
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """One incoming connection: its messages are handled one after the other (FIFO)."""
-        peer = writer.get_extra_info("peername")[0]
-
-        def reply(msg: dict[str, Any]) -> None:
-            writer.write(encode(msg))
-
+        conn = Connection(writer)
+        loop = asyncio.get_running_loop()
         try:
             while (msg := await read_message(reader)) is not None:
-                await self.on_tcp_message(msg, peer, reply)
+                conn.last_seen = loop.time()
+                await self.on_tcp_message(msg, conn.peer, conn)
         except (OSError, ProtocolError) as exc:
-            log.debug("connection from %s closed: %r", peer, exc)
+            log.debug("connection from %s closed: %r", conn.peer, exc)
         finally:
-            writer.close()
+            conn.close()
 
-    async def on_tcp_message(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None:
+    async def on_tcp_message(self, msg: dict[str, Any], peer: str, conn: Connection | None) -> None:
+        """A message from an incoming connection, or (conn None) a reply on our link to the right."""
         if msg.get("cluster") != self.config.cluster:
             return
         observe_hosts(msg, peer)
         try:
-            await self._dispatch(msg, peer, reply)
+            await self._dispatch(msg, peer, conn)
         except (KeyError, TypeError, ValueError) as exc:
             log.warning("bad %s message from %s: %r", msg.get("type"), peer, exc)
 
-    async def _dispatch(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None:
+    async def _dispatch(self, msg: dict[str, Any], peer: str, conn: Connection | None) -> None:
         kind = msg["type"]
         # Requests on short-lived connections are answered at once from the current state.
         if kind == "JOIN":
-            self._answer(reply, self.ring.on_join(msg, peer))
+            self._answer(conn, self.ring.on_join(msg, peer))
             return
         if kind == "RING_REPAIR":
-            self._answer(reply, self.ring.on_ring_repair(msg))
+            self._answer(conn, self.ring.on_ring_repair(msg))
             return
         # Ring messages wait while our own JOIN or RING_REPAIR is in flight (see Ring.ready).
         await self.ring.ready.wait()
         if kind == "SET_LEFT":
             self.ring.on_set_left(msg)
         elif kind == "HEARTBEAT":
-            self._answer(reply, self.ring.on_heartbeat(msg))
+            self._answer(conn, self.ring.on_heartbeat(msg))
         elif kind == "NOT_YOUR_RIGHT":
             self.ring.on_not_your_right(msg)
         elif kind in ("ELECTION", "LEADER"):
@@ -262,6 +262,6 @@ class Node:
             log.debug("ignoring %s from %s", kind, peer)
 
     @staticmethod
-    def _answer(reply: Reply | None, msg: dict[str, Any] | None) -> None:
-        if reply is not None and msg is not None:
-            reply(msg)
+    def _answer(conn: Connection | None, msg: dict[str, Any] | None) -> None:
+        if conn is not None and msg is not None:
+            conn.send(msg)

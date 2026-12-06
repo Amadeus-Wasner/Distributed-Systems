@@ -22,12 +22,11 @@ reliable FIFO channels between live processes (TCP).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from typing import Any, Protocol
 
 from ludo.config import Timings
 from ludo.log import EventLog
-from ludo.net import Link, request
+from ludo.net import Connection, Link, request
 from ludo.protocol import NodeInfo, observe_hosts
 from ludo.server.discovery import Discovery
 
@@ -35,8 +34,6 @@ IN_RING = "in_ring"
 DISCOVERING = "discovering"
 PROBE_ROUNDS = 5  # REPAIR_PROBE broadcasts (spec §5.4 step 5)
 PROBE_INTERVAL = 0.5
-
-Reply = Callable[[dict[str, Any]], None]
 
 
 class RingOwner(Protocol):
@@ -52,7 +49,7 @@ class RingOwner(Protocol):
 
     def on_repaired(self, dead: list[str]) -> None: ...
 
-    async def on_tcp_message(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None: ...
+    async def on_tcp_message(self, msg: dict[str, Any], peer: str, conn: Connection | None) -> None: ...
 
 
 class Ring:

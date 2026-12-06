@@ -1,5 +1,5 @@
-"""TCP helpers (spec §4): short request/response exchanges and the persistent
-FIFO link to the right neighbour.
+"""TCP helpers (spec §4): short request/response exchanges, incoming connections
+and the persistent FIFO link to the right neighbour.
 
 Concept (lecture 04): TCP gives a reliable FIFO channel between two live
 processes; LCR and the ring protocols assume exactly such channels. Messages of
@@ -37,6 +37,38 @@ async def request(target: NodeInfo, msg: dict[str, Any], timeout: float) -> dict
     finally:
         if writer is not None:
             writer.close()
+
+
+class Connection:
+    """An incoming TCP connection (a client, or a server that sends a request).
+
+    `send` writes without waiting and never raises. The `on_close` callbacks run
+    once, when the connection is closed by either side. `last_seen` is the loop
+    time of the last message received; the owner of the read loop updates it.
+    """
+
+    def __init__(self, writer: asyncio.StreamWriter) -> None:
+        self._writer = writer
+        self.peer: str = writer.get_extra_info("peername")[0]
+        self.closed = False
+        self.last_seen = asyncio.get_running_loop().time()
+        self.on_close: list[Callable[[Connection], None]] = []
+
+    def send(self, msg: dict[str, Any]) -> None:
+        if self.closed:
+            return
+        try:
+            self._writer.write(encode(msg))
+        except (OSError, RuntimeError, ProtocolError) as exc:
+            log.debug("send to %s failed: %r", self.peer, exc)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self._writer.close()
+        for callback in self.on_close:
+            callback(self)
 
 
 class Link:
