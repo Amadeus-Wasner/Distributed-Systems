@@ -2,7 +2,8 @@
 
 The Node owns the parts of one server and connects them:
 - discovery.py: UDP broadcast discovery of other servers (R-1),
-- ring.py: ring membership: join and heartbeats,
+- ring.py: ring membership: join, heartbeats, failure detection and ring
+  repair (R-2), leaving and rejoining after a wrong suspicion,
 - election.py: the LCR leader election (R-3), a pure state machine; the node
   feeds it the ELECTION/LEADER messages and restarts it on timeout.
 It dispatches every incoming message to the part that is responsible for it.
@@ -39,7 +40,7 @@ class Node:
         self.discovery = Discovery(
             config.cluster, self.uuid, config.discovery_port, config.broadcast,
             listen=True, on_datagram=self.on_datagram)
-        self.ring = Ring(self.uuid, config.cluster, self.timings, self.events, owner=self)
+        self.ring = Ring(self.uuid, config.cluster, self.timings, self.events, self.discovery, owner=self)
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # ----------------------------------------------------------------- lifecycle
@@ -65,6 +66,7 @@ class Node:
         """Periodic checks, every hb_interval / 2."""
         while True:
             await asyncio.sleep(self.timings.hb_interval / 2)
+            await self.ring.check_left()
             self._check_election_timeout()
 
     def _task_done(self, task: asyncio.Task[Any]) -> None:
@@ -102,6 +104,10 @@ class Node:
         kind = msg["type"]
         if kind == "DISCOVER":
             self._on_discover(msg, addr)
+        elif kind == "REPAIR_PROBE":
+            answer = self.ring.on_repair_probe(msg)
+            if answer is not None:
+                self.discovery.send(answer, addr)
         elif kind == "STATUS_REQUEST":
             self.discovery.send(self.status(), addr)
 
@@ -144,6 +150,25 @@ class Node:
         if self.leader is None and leader is not None and not self.election.participant:
             self.set_leader(leader)
 
+    # ------------------------------------------------- leaving and repair (§5.4)
+
+    def leave_ring(self, reason: str) -> None:
+        """We were excluded from the ring (a "zombie", spec §5.5): drop all ring
+        state and join again through discovery."""
+        if not self.ring.in_ring:
+            return
+        self.ring.reset()
+        self.leader = None
+        self.election = LcrElection(self.uuid)
+        self.election_deadline = None
+        self.events.emit("rejoin", reason=reason)
+        self._spawn(self.enter_ring())
+
+    def on_repaired(self, dead: list[str]) -> None:
+        """After a repair: if the leader crashed, elect a new one (the ring is intact again)."""
+        if self.leader is not None and self.leader.uuid in dead:
+            self.start_election("leader_failed")
+
     # ---------------------------------------------------------- election (§5.6)
 
     def start_election(self, reason: str) -> None:
@@ -184,7 +209,8 @@ class Node:
     def _check_election_timeout(self) -> None:
         """No LEADER within election_timeout (a crash or join during the election): start again."""
         deadline = self.election_deadline
-        if self.ring.in_ring and self.election.participant and deadline is not None                 and asyncio.get_running_loop().time() > deadline:
+        expired = deadline is not None and asyncio.get_running_loop().time() > deadline
+        if self.ring.in_ring and self.election.participant and expired:
             self.start_election("timeout")
 
     # --------------------------------------------------------------------- TCP
@@ -219,12 +245,17 @@ class Node:
         if kind == "JOIN":
             self._answer(reply, self.ring.on_join(msg, peer))
             return
-        # Ring messages wait while our own JOIN is in flight (see Ring.ready).
+        if kind == "RING_REPAIR":
+            self._answer(reply, self.ring.on_ring_repair(msg))
+            return
+        # Ring messages wait while our own JOIN or RING_REPAIR is in flight (see Ring.ready).
         await self.ring.ready.wait()
         if kind == "SET_LEFT":
             self.ring.on_set_left(msg)
         elif kind == "HEARTBEAT":
             self._answer(reply, self.ring.on_heartbeat(msg))
+        elif kind == "NOT_YOUR_RIGHT":
+            self.ring.on_not_your_right(msg)
         elif kind in ("ELECTION", "LEADER"):
             self.on_lcr_message(msg)
         else:

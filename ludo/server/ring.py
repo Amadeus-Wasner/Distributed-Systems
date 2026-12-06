@@ -1,4 +1,4 @@
-"""Ring membership of one server (spec §3, §5.1-§5.3).
+"""Ring membership of one server (spec §3, §5.1-§5.5).
 
 Concept (lecture 12): a logical unidirectional ring. Each server knows only
 itself, its `left` (predecessor) and `right` (successor), `left2` (its left's
@@ -6,9 +6,17 @@ left, learned from heartbeats) and the leader. There is no list of servers
 anywhere. Ring messages always travel to the right, over one persistent FIFO
 TCP link per server.
 
-Concept (lecture 14): heartbeats. Every server sends a heartbeat to its right
-every `hb_interval`; the receiver accepts heartbeats only from its current left.
-Assumptions: reliable FIFO channels between live processes (TCP).
+Concept (lecture 14): crash failure detection by heartbeats. Every server
+sends a heartbeat to its right every `hb_interval`; the receiver accepts
+heartbeats only from its current left and suspects its left to have crashed
+after `hb_timeout` without one. It then repairs the ring around the crashed
+node, using `left2`. Such a timeout-based failure detector is unreliable: a
+slow or suspended node can be suspected wrongly. A wrongly excluded node (a
+"zombie") notices it (NOT_YOUR_RIGHT, failed repair), leaves the ring and
+joins again through discovery (§5.5).
+
+Assumptions: fail-stop crashes, at most one crash per detection window,
+reliable FIFO channels between live processes (TCP).
 """
 
 from __future__ import annotations
@@ -21,9 +29,12 @@ from ludo.config import Timings
 from ludo.log import EventLog
 from ludo.net import Link, request
 from ludo.protocol import NodeInfo, observe_hosts
+from ludo.server.discovery import Discovery
 
 IN_RING = "in_ring"
 DISCOVERING = "discovering"
+PROBE_ROUNDS = 5  # REPAIR_PROBE broadcasts (spec §5.4 step 5)
+PROBE_INTERVAL = 0.5
 
 Reply = Callable[[dict[str, Any]], None]
 
@@ -37,23 +48,29 @@ class RingOwner(Protocol):
 
     def deliver_local(self, msg: dict[str, Any]) -> None: ...
 
+    def leave_ring(self, reason: str) -> None: ...
+
+    def on_repaired(self, dead: list[str]) -> None: ...
+
     async def on_tcp_message(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None: ...
 
 
 class Ring:
     """The neighbour state of this server and the protocols that change it.
 
-    `ready` is cleared while this server's own JOIN request is in flight.
+    `ready` is cleared while this server's own JOIN or RING_REPAIR is in flight.
     Ring messages from other connections wait for it, so they are applied to
     the new neighbour state. Example: the first heartbeat of our new left can
     arrive before the JOIN_ACK that tells us who our left is.
     """
 
-    def __init__(self, uuid: str, cluster: str, timings: Timings, events: EventLog, owner: RingOwner) -> None:
+    def __init__(self, uuid: str, cluster: str, timings: Timings, events: EventLog,
+                 discovery: Discovery, owner: RingOwner) -> None:
         self.uuid = uuid
         self.cluster = cluster
         self.timings = timings
         self.events = events
+        self.discovery = discovery
         self.owner = owner
         self.port = 0  # TCP listening port, set when the server has started
         self.my_host: str | None = None  # our address as seen by others, once learned
@@ -62,6 +79,7 @@ class Ring:
         self.right: NodeInfo | None = None
         self.left2: NodeInfo | None = None
         self.last_hb = 0.0  # when the last heartbeat from left arrived (loop time)
+        self.suspected = False  # the previous check already saw a heartbeat timeout
         self.link: Link | None = None  # persistent link to right
         self.ready = asyncio.Event()
         self.ready.set()
@@ -85,6 +103,7 @@ class Ring:
     def _set_left(self, node: NodeInfo) -> None:
         self.left, self.left2 = node, None  # left2 is unknown until the first heartbeat
         self.last_hb = asyncio.get_running_loop().time()
+        self.suspected = False
 
     def _set_right(self, node: NodeInfo) -> None:
         """A new right gets a new link; the old link and its queue are discarded."""
@@ -177,6 +196,15 @@ class Ring:
         self._set_left(node)
         self._emit_neighbours()
 
+    def reset(self) -> None:
+        """Forget all neighbour state, before joining again (spec §5.5)."""
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        self.state = DISCOVERING
+        self.left = self.right = self.left2 = None
+        self.suspected = False
+
     # ------------------------------------------------------------- heartbeats
 
     async def heartbeat_loop(self) -> None:
@@ -196,4 +224,99 @@ class Ring:
         self.last_hb = asyncio.get_running_loop().time()
         self.left2 = NodeInfo.from_dict(msg["left"]) if msg.get("left") else None
         self.owner.adopt_leader(NodeInfo.from_dict(msg["leader"]) if msg.get("leader") else None)
+        return None
+
+    def on_not_your_right(self, msg: dict[str, Any]) -> None:
+        """Our right does not accept us as its left: we were excluded from the ring."""
+        if self.in_ring and self.right is not None and msg["from"] == self.right.uuid:
+            self.owner.leave_ring("not_your_right")
+
+    # ------------------------------------------------ failure detection (§5.3)
+
+    async def check_left(self) -> None:
+        """Called every hb_interval / 2: suspect the left after hb_timeout without heartbeat.
+
+        The timeout must be seen by two consecutive checks. After this process
+        was suspended, heartbeats may still wait in the socket buffer; they are
+        read before the second check.
+        """
+        if not self.in_ring or self.left is None or self.is_me(self.left):
+            self.suspected = False
+            return
+        if asyncio.get_running_loop().time() - self.last_hb <= self.timings.hb_timeout:
+            self.suspected = False
+            return
+        if not self.suspected:
+            self.suspected = True
+            return
+        await self.repair()
+
+    # ------------------------------------------------------ ring repair (§5.4)
+
+    async def repair(self) -> None:
+        """We are the detector D: close the ring around our crashed left X."""
+        assert self.left is not None
+        dead = [self.left.uuid]
+        self.events.emit("heartbeat_timeout", left=self.left.uuid)
+        self.ready.clear()
+        try:
+            new_left = await self._find_new_left(dead)
+            if new_left is None:
+                # Nobody accepts us: either we were excluded ourselves, or everybody
+                # else is gone. Discovery finds the ring again or founds a new one.
+                self.owner.leave_ring("repair_failed")
+                return
+            self._set_left(new_left)
+            if self.is_me(new_left):
+                self._set_right(new_left)  # we are alone: a ring of one
+            self.events.emit("ring_repaired", left=new_left.uuid, dead=dead)
+            self._emit_neighbours()
+        finally:
+            self.ready.set()
+        self.owner.on_repaired(dead)
+
+    async def _find_new_left(self, dead: list[str]) -> NodeInfo | None:
+        """The live server L2 that accepts us as its right. Adds unreachable servers to `dead`."""
+        candidate = self.left2
+        if self.is_me(candidate):  # X's left is ourselves: the ring had two members
+            return candidate
+        if candidate is not None:
+            reply = await self._request_repair(candidate, dead)
+            if reply is not None and reply.get("type") == "REPAIR_ACK":
+                return candidate
+            if reply is None:
+                dead.append(candidate.uuid)  # unreachable: crashed as well
+        # Fallback: ask by broadcast who has one of the dead servers as its right.
+        probe = self.msg("REPAIR_PROBE", dead=dead)
+        answers = await self.discovery.collect(probe, "REPAIR_HERE", PROBE_ROUNDS, PROBE_INTERVAL,
+                                               first_only=True)
+        for answer, _ in answers:
+            candidate = NodeInfo.from_dict(answer["node"])
+            reply = await self._request_repair(candidate, dead)
+            if reply is not None and reply.get("type") == "REPAIR_ACK":
+                return candidate
+        return None
+
+    async def _request_repair(self, target: NodeInfo, dead: list[str]) -> dict[str, Any] | None:
+        repair = self.msg("RING_REPAIR", node=self.me().to_dict(), dead=dead)
+        return await request(target, repair, self.timings.request_timeout)
+
+    def on_ring_repair(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """We are L2: accept the requester as our right if our right is dead or already it."""
+        requester = NodeInfo.from_dict(msg["node"])
+        right = self.right
+        if self.in_ring and self.ready.is_set() and right is not None \
+                and (right.uuid in msg["dead"] or right.uuid == requester.uuid):
+            if right.uuid != requester.uuid:
+                self._set_right(requester)
+                self._emit_neighbours()
+            return self.msg("REPAIR_ACK")
+        return self.msg("REPAIR_NACK", right=right.to_dict() if right else None)
+
+    def on_repair_probe(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        """Answer REPAIR_HERE if our right is one of the dead servers."""
+        right = self.right
+        if self.in_ring and self.ready.is_set() and right is not None and not self.is_me(right) \
+                and right.uuid in msg["dead"]:
+            return self.msg("REPAIR_HERE", node=self.me().to_dict())
         return None
