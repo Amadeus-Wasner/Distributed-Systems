@@ -4,6 +4,8 @@ Human-readable log lines go to stderr. With `--events` every significant state
 transition is also printed as one JSON line to stdout:
 `{"ts": ..., "node": ..., "event": ..., <fields>}`. Tests synchronise on these
 events instead of sleeping. No algorithm reads the event log.
+Events that happen on every game change are logged to stderr at DEBUG level
+only, so the human-readable log stays readable; the JSON stream has them all.
 """
 
 from __future__ import annotations
@@ -13,6 +15,8 @@ import logging
 import sys
 import time
 from typing import Any, TextIO
+
+FREQUENT_EVENTS = frozenset({"replicated", "backup_stored"})  # one per game change
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -34,7 +38,8 @@ class EventLog:
         self.log = logging.getLogger(f"ludo.{node[:8]}")
 
     def emit(self, event: str, **fields: Any) -> None:
-        self.log.info("%s %s", event, fields)
+        level = logging.DEBUG if event in FREQUENT_EVENTS else logging.INFO
+        self.log.log(level, "%s %s", event, fields)
         if self.enabled:
             line = json.dumps({"ts": time.time(), "node": self.node, "event": event, **fields})
             print(line, file=self.stream or sys.stdout, flush=True)
