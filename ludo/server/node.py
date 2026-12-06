@@ -7,7 +7,8 @@ The Node owns the parts of one server and connects them:
 - election.py: the LCR leader election (R-3), a pure state machine; the node
   feeds it the ELECTION/LEADER messages and restarts it on timeout,
 - lobby.py: the leader's lobby and the game offer along the ring,
-- gamemaster.py: the games hosted by this server and their clients.
+- gamemaster.py: the games hosted by this server and their clients,
+- backup.py: the backups of the games of our left neighbour.
 It dispatches every incoming message to the part that is responsible for it.
 """
 
@@ -24,6 +25,7 @@ from ludo.config import Config
 from ludo.log import EventLog
 from ludo.net import Connection
 from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, observe_hosts, read_message
+from ludo.server.backup import BackupStore
 from ludo.server.discovery import Address, Discovery, Here, decide
 from ludo.server.election import LcrElection, Message
 from ludo.server.gamemaster import GameMaster
@@ -49,6 +51,7 @@ class Node:
             listen=True, on_datagram=self.on_datagram)
         self.ring = Ring(self.uuid, config.cluster, self.timings, self.events, self.discovery, owner=self)
         self.gm = GameMaster(self.ring, self.events, self.timings)
+        self.backups = BackupStore()
         self.lobbies = Lobbies(self.ring, self.gm, self.events, self.timings, config.game_size, self.is_leader)
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -119,6 +122,11 @@ class Node:
                 self.discovery.send(answer, addr)
         elif kind == "STATUS_REQUEST":
             self.discovery.send(self.status(), addr)
+        elif kind == "FIND_GAME":  # a client looks for the GM of its game (spec §7.3)
+            version = self.gm.confirmed_version(msg["game_id"])
+            if version is not None:
+                self.discovery.send(self.ring.msg("GAME_HERE", game_id=msg["game_id"], port=self.ring.port,
+                                                  version=version), addr)
 
     def _on_discover(self, msg: dict[str, Any], addr: Address) -> None:
         """Every server answers servers; only the leader answers clients."""
@@ -141,7 +149,7 @@ class Node:
         return ring.msg(
             "STATUS", uuid=self.uuid, state=ring.state, port=ring.port,
             left=uid(ring.left), right=uid(ring.right), left2=uid(ring.left2), leader=uid(self.leader),
-            participant=self.election.participant, games=sorted(self.gm.games), backups=[])
+            participant=self.election.participant, games=sorted(self.gm.games), backups=sorted(self.backups.backups))
 
     # ------------------------------------------------------------------ leader
 
@@ -171,6 +179,8 @@ class Node:
             return
         self.ring.reset()
         self.gm.drop_all()
+        self.gm.backup_holder = None
+        self.backups.clear()
         self.lobbies.close()
         self.leader = None
         self.election = LcrElection(self.uuid)
@@ -179,9 +189,29 @@ class Node:
         self._spawn(self.enter_ring())
 
     def on_repaired(self, dead: list[str]) -> None:
-        """After a repair: if the leader crashed, elect a new one (the ring is intact again)."""
+        """After a repair: take over the games of the dead servers whose backups we hold, and
+        if the leader crashed, elect a new one (the ring is intact again)."""
+        for backup in self.backups.take(dead):
+            self.gm.take_over(backup)
         if self.leader is not None and self.leader.uuid in dead:
             self.start_election("leader_failed")
+
+    def on_neighbours_changed(self) -> None:
+        """Re-replicate to a new right; drop backups that are not from our left (spec §7.2)."""
+        self.gm.on_right_changed()
+        if self.ring.left is not None:
+            self.backups.retain(self.ring.left.uuid)
+
+    # --------------------------------------------------------- backups (§7.2)
+
+    def on_state_backup(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Store a snapshot, but only from our current left (spec §5.5)."""
+        left = self.ring.left
+        if not self.ring.in_ring or left is None or msg["from"] != left.uuid:
+            return self.ring.msg("BACKUP_NACK", game_id=msg["game_id"], reason="not your right")
+        version = self.backups.store(msg["game_id"], msg["from"], int(msg["version"]), msg["snapshot"])
+        self.events.emit("backup_stored", game_id=msg["game_id"], version=version, gm=msg["from"])
+        return self.ring.msg("BACKUP_ACK", game_id=msg["game_id"], version=version)
 
     # ---------------------------------------------------------- election (§5.6)
 
@@ -284,6 +314,14 @@ class Node:
             self.lobbies.on_lobby_offer(msg)
         elif kind == "GAME_ACCEPTED":
             self.lobbies.on_game_accepted(msg)
+        elif kind == "STATE_BACKUP":
+            self._answer(conn, self.on_state_backup(msg))
+        elif kind == "BACKUP_ACK":
+            self.gm.on_backup_ack(msg)
+        elif kind == "BACKUP_NACK":
+            log.info("backup of %s refused by %s: %s", msg.get("game_id"), msg["from"][:8], msg.get("reason"))
+        elif kind == "GAME_ENDED":
+            self.backups.drop(msg["game_id"], msg["from"])
         else:
             log.debug("ignoring %s from %s", kind, peer)
 

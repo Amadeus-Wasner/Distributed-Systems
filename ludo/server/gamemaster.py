@@ -9,6 +9,11 @@ its operations (`seq`) and resends an unconfirmed one with the same number
 after a reconnect. The GM remembers per player the last `seq` and its result:
 a duplicate gets the stored result again and changes nothing.
 
+Concept (lecture 13): passive replication. After every change the GM sends
+the snapshot to its right neighbour (STATE_BACKUP) and tells the clients the
+new state only after the BACKUP_ACK, so every state a client has seen survives
+a crash of the GM: the backup holder takes the game over (`take_over`).
+
 `Session` below is the pure part: rules state, players, sequence numbers and
 the bot turns, without any I/O. It is unit-tested on its own. `GameMaster`
 hosts the sessions of this server: one worker task per game executes the
@@ -34,6 +39,7 @@ from ludo.game.bot import choose_move
 from ludo.game.rules import AWAIT_ROLL, FINISHED, GameState, RuleError
 from ludo.log import EventLog
 from ludo.net import Connection
+from ludo.server.backup import Backup
 from ludo.server.ring import Ring
 
 log = logging.getLogger("ludo.gm")
@@ -166,6 +172,8 @@ class Game:
     inbox: asyncio.Queue[Item] = field(default_factory=asyncio.Queue)  # work for the worker task
     conns: dict[int, Connection] = field(default_factory=dict)  # player_id -> client connection
     confirmed_version: int | None = None  # the latest version the clients may see
+    acked_version: int = -1  # the latest version our current right has acknowledged
+    acked: asyncio.Event = field(default_factory=asyncio.Event)
     started: bool = False  # False: still waiting for the human players to join
     start_deadline: float = 0.0
     orphan_deadline: float | None = None  # drop the game if no human has joined by then
@@ -181,6 +189,7 @@ class GameMaster:
         self.events = events
         self.timings = timings
         self.games: dict[str, Game] = {}
+        self.backup_holder: str | None = None  # the right neighbour our games are replicated to
         self._random = random.SystemRandom()  # the dice are rolled on the GM only
 
     @property
@@ -193,6 +202,20 @@ class GameMaster:
         game = Game(Session.new(game_id, players))
         game.orphan_deadline = self._now() + self.timings.orphan_timeout
         self._start(game)
+
+    def take_over(self, backup: Backup) -> None:
+        """Our left crashed and we hold its backup: we are the new GM (spec §7.3).
+        Nobody is connected yet; the clients find us with FIND_GAME."""
+        session = Session.from_snapshot(backup.snapshot)
+        if session.game_id in self.games:
+            return
+        self.events.emit("game_takeover", game_id=session.game_id, version=session.version, **{"from": backup.gm})
+        self._start(Game(session))
+
+    def confirmed_version(self, game_id: str) -> int | None:
+        """For GAME_HERE: the version our clients may see, None if we do not host the game."""
+        game = self.games.get(game_id)
+        return game.confirmed_version if game is not None else None
 
     def drop_all(self) -> None:
         """We left the ring (spec §5.5): drop all games; their clients find the new GM."""
@@ -210,6 +233,52 @@ class GameMaster:
             conn.send(self._msg("ERROR", game_id=msg["game_id"], error="unknown game"))
             return
         game.inbox.put_nowait((msg, conn))
+
+    # -------------------------------------------------------- replication
+
+    def on_right_changed(self) -> None:
+        """Our right neighbour changed: send it the snapshots of all games at once (spec §7.2)."""
+        right = self.ring.right
+        if right is None or right.uuid == self.backup_holder:
+            return
+        self.backup_holder = right.uuid
+        for game in self.games.values():
+            game.acked_version = -1  # acknowledgements of the old right do not count
+            self._send_backup(game)
+
+    def on_backup_ack(self, msg: dict[str, Any]) -> None:
+        right, game = self.ring.right, self.games.get(msg["game_id"])
+        if game is None or right is None or msg["from"] != right.uuid:
+            return  # only the current right holds the backup
+        game.acked_version = max(game.acked_version, int(msg["version"]))
+        game.acked.set()
+
+    async def _replicate(self, game: Game) -> None:
+        """Wait until our current right has acknowledged the current version; re-send
+        every backup_timeout, to whoever is our right by then (spec §7.2)."""
+        version = game.session.version
+        while True:
+            right = self.ring.right
+            if self.ring.is_me(right):
+                self.events.emit("replicated", game_id=game.session.game_id, version=version, backup=None)
+                return  # a ring of one: no backup
+            if right is not None and game.acked_version >= version:
+                self.events.emit("replicated", game_id=game.session.game_id, version=version, backup=right.uuid)
+                return
+            game.acked.clear()
+            self._send_backup(game)
+            try:
+                await asyncio.wait_for(game.acked.wait(), self.timings.backup_timeout)
+            except TimeoutError:
+                pass
+
+    def _send_backup(self, game: Game) -> None:
+        session = game.session
+        if self.ring.right is not None and not self.ring.is_me(self.ring.right):
+            self.ring.send(self.ring.msg("STATE_BACKUP", game_id=session.game_id, version=session.version,
+                                         snapshot=session.snapshot(), gm=self.ring.me().to_dict()))
+
+    # ------------------------------------------------------------ clients
 
     async def ping_loop(self) -> None:
         """PING every client every client_timeout / 3; close silent connections (spec §7.1)."""
@@ -327,8 +396,9 @@ class GameMaster:
         game.inbox.put_nowait((None, None))  # re-plan: a bot plays for the player
 
     async def _commit(self, game: Game) -> None:
-        """The session is new or has changed: tell the clients."""
+        """The session is new or has changed: replicate it, then tell the clients."""
         session = game.session
+        await self._replicate(game)
         game.confirmed_version = session.version
         state = self._state(game)
         for conn in list(game.conns.values()):
@@ -340,6 +410,7 @@ class GameMaster:
     def _remove(self, game: Game) -> None:
         self.games.pop(game.session.game_id, None)
         self._close_clients(game)
+        self.ring.send(self.ring.msg("GAME_ENDED", game_id=game.session.game_id))  # drops the backup
 
     @staticmethod
     def _close_clients(game: Game) -> None:

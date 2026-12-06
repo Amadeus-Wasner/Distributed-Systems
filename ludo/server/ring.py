@@ -49,6 +49,8 @@ class RingOwner(Protocol):
 
     def on_repaired(self, dead: list[str]) -> None: ...
 
+    def on_neighbours_changed(self) -> None: ...
+
     async def on_tcp_message(self, msg: dict[str, Any], peer: str, conn: Connection | None) -> None: ...
 
 
@@ -114,8 +116,10 @@ class Ring:
                              connect_timeout=self.timings.request_timeout)
 
     def _emit_neighbours(self) -> None:
+        """Called after every change of left or right."""
         assert self.left is not None and self.right is not None
         self.events.emit("neighbours", left=self.left.uuid, right=self.right.uuid)
+        self.owner.on_neighbours_changed()
 
     def _on_link_connected(self, own_host: str) -> None:
         self.my_host = own_host  # the address our right neighbour sees
@@ -267,10 +271,10 @@ class Ring:
             if self.is_me(new_left):
                 self._set_right(new_left)  # we are alone: a ring of one
             self.events.emit("ring_repaired", left=new_left.uuid, dead=dead)
-            self._emit_neighbours()
         finally:
             self.ready.set()
-        self.owner.on_repaired(dead)
+        self.owner.on_repaired(dead)  # first take over the games of the dead (§7.3) ...
+        self._emit_neighbours()  # ... then drop the backups that are stale now
 
     async def _find_new_left(self, dead: list[str]) -> NodeInfo | None:
         """The live server L2 that accepts us as its right. Adds unreachable servers to `dead`."""
