@@ -66,7 +66,8 @@ class Node:
         self._spawn(self.enter_ring())
         try:
             async with server:  # runs until cancelled (Ctrl-C)
-                await asyncio.gather(self.ring.heartbeat_loop(), self._tick_loop(), self.gm.ping_loop())
+                await asyncio.gather(self.ring.heartbeat_loop(), self._tick_loop(), self.gm.ping_loop(),
+                                     self.lobbies.keepalive_loop())
         finally:
             self.discovery.close()
 

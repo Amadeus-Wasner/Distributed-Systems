@@ -128,7 +128,10 @@ class ClientCore:
     # ----------------------------------------------------------------- lobby
 
     async def _lobby(self) -> None:
-        """Find the leader and wait in its lobby for GAME_ASSIGNED (spec §6)."""
+        """Find the leader and wait in its lobby for GAME_ASSIGNED (spec §6).
+
+        The leader repeats LOBBY_STATUS every client_timeout / 3; after
+        client_timeout without a message the leader is taken as dead."""
         while True:
             host, port = await self._find_leader()
             try:
@@ -136,21 +139,28 @@ class ClientCore:
                     asyncio.open_connection(host, port, limit=MAX_LINE), self.client_timeout)
             except (OSError, TimeoutError):
                 continue
+            shown = None  # (status, players) of the last "lobby" event; keepalives repeat it
             try:
                 writer.write(encode(self._msg("HELLO", name=self.name, human=True)))
-                while (msg := await read_message(reader)) is not None:
+                while True:
+                    async with asyncio.timeout(self.client_timeout):
+                        msg = await read_message(reader)
+                    if msg is None:
+                        break
                     if msg["type"] == "LOBBY_STATUS":
-                        self._publish("lobby", msg)
+                        if (msg["status"], msg["players"]) != shown:
+                            shown = (msg["status"], msg["players"])
+                            self._publish("lobby", msg)
                     elif msg["type"] == "GAME_ASSIGNED":
                         self._assigned(msg, host)
                         return
                     elif msg["type"] == "ERROR":
                         self._publish("error", msg)
-            except (OSError, ProtocolError):
+            except (OSError, TimeoutError, ProtocolError):
                 pass
             finally:
                 writer.close()
-            # The leader crashed or is no longer the leader: find the leader again.
+            # The leader crashed, is silent or is no longer the leader: find the leader again.
 
     async def _find_leader(self) -> Address:
         """Broadcast DISCOVER{role: client} every second until the leader answers."""

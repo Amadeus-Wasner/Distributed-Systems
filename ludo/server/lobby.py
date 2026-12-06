@@ -14,7 +14,9 @@ right; a message can be lost when a neighbour crashes, hence the offer
 timeout and retry with a new game_id.
 
 The lobby is not replicated: if the leader crashes, its clients find the new
-leader by broadcast and say HELLO again.
+leader by broadcast and say HELLO again. They notice the crash because the
+leader repeats LOBBY_STATUS every client_timeout / 3 (keepalive); a client
+that hears nothing for client_timeout looks for the leader again.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ class Lobby:
     seats: list[tuple[str, Connection]] = field(default_factory=list)  # (name, client connection)
     full: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
+    status: str = "waiting"  # the last LOBBY_STATUS, repeated as keepalive
 
 
 class Lobbies:
@@ -157,9 +160,17 @@ class Lobbies:
             conn.close()
 
     def _status(self, lobby: Lobby, status: str) -> None:
+        lobby.status = status
         msg = self._msg("LOBBY_STATUS", status=status, players=[name for name, _ in lobby.seats])
         for _, conn in lobby.seats:
             conn.send(msg)
+
+    async def keepalive_loop(self) -> None:
+        """Repeat LOBBY_STATUS every client_timeout / 3, so lobby clients notice a dead leader."""
+        while True:
+            await asyncio.sleep(self.timings.client_timeout / 3)
+            for lobby in list(self.lobbies):
+                self._status(lobby, lobby.status)
 
     def close(self) -> None:
         """We left the ring: give up all lobbies; their clients find the new leader."""

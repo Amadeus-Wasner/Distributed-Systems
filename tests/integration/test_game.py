@@ -58,3 +58,20 @@ def test_lobby_waits_for_a_free_server(cluster, clients):
     cluster.wait_for("game_accepted", second)
     for client in waiting:
         client.wait_for("state")
+
+
+def test_lobby_client_moves_to_the_new_leader_when_the_leader_stops(cluster, clients):
+    nodes = start_ring(cluster, 3, *GAME, "--lobby-timeout", "60")
+    old = max(nodes)
+    waiting = clients.start("C")
+    waiting.wait_for("lobby")
+    cluster.wait_for("lobby_player", old, where=lambda e: e["name"] == "C")
+    new = max(nodes - {old})
+    cluster.suspend(old)  # silent, connections stay open: only the keepalive timeout notices it
+    try:
+        cluster.wait_for("lobby_player", new, where=lambda e: e["name"] == "C", timeout=30)
+        clients.start("D")
+        assert waiting.wait_for("assigned", timeout=30)["gm"]["uuid"] == new
+        waiting.wait_for("state")
+    finally:
+        cluster.resume(old)
