@@ -26,7 +26,8 @@ from ludo.log import EventLog
 from ludo.net import Connection
 from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, observe_hosts, read_message
 from ludo.server.backup import BackupStore
-from ludo.server.discovery import Address, Discovery, Here, decide
+from ludo.discovery import Address, Discovery
+from ludo.server.discovery import Here, decide
 from ludo.server.election import LcrElection, Message
 from ludo.server.gamemaster import GameMaster
 from ludo.server.lobby import Lobbies

@@ -32,7 +32,7 @@ from typing import Any
 from ludo.game import rules
 from ludo.game.bot import choose_move
 from ludo.protocol import MAX_LINE, ProtocolError, encode, read_message
-from ludo.server.discovery import Discovery
+from ludo.discovery import Discovery
 
 Address = tuple[str, int]
 Event = tuple[str, dict[str, Any]]

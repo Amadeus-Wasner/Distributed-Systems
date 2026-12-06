@@ -28,7 +28,7 @@ from ludo.config import Timings
 from ludo.log import EventLog
 from ludo.net import Connection, Link, request
 from ludo.protocol import NodeInfo, observe_hosts
-from ludo.server.discovery import Discovery
+from ludo.discovery import Discovery
 
 IN_RING = "in_ring"
 DISCOVERING = "discovering"

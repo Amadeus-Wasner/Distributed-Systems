@@ -1,6 +1,7 @@
 import asyncio
 
-from ludo.server.discovery import Discovery, Here, decide, default_broadcast_addresses
+from ludo.discovery import Discovery, default_broadcast_addresses
+from ludo.server.discovery import Here, decide
 from tests.harness import free_udp_port
 
 ME = "5" * 32

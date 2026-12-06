@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Any
 
-from ludo.server.discovery import Discovery
+from ludo.discovery import Discovery
 
 
 def render(statuses: dict[str, dict[str, Any]]) -> str:
