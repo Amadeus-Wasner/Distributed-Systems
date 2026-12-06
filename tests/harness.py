@@ -46,8 +46,9 @@ def free_udp_port() -> int:
 
 
 def ring_problem(status: Status, members: set[str], leader: str | None) -> str | None:
-    """None if `status` shows exactly `members` in one consistent ring (and agreeing on
-    `leader`, if given, with no election running); otherwise a description of the problem."""
+    """None if `status` shows exactly `members` in one consistent ring, with `left2` learned
+    from heartbeats (and agreeing on `leader`, if given, with no election running);
+    otherwise a description of the problem."""
     if set(status) != members:
         return f"servers {sorted(u[:8] for u in status)} != expected {sorted(u[:8] for u in members)}"
     for node, s in status.items():
@@ -65,6 +66,8 @@ def ring_problem(status: Status, members: set[str], leader: str | None) -> str |
     for node, s in status.items():
         if status[s["right"]]["left"] != node:
             return f"left of {s['right'][:8]} is not {node[:8]}"
+        if len(members) > 1 and s["left2"] != status[s["left"]]["left"]:
+            return f"left2 of {node[:8]} is {s['left2']}, not yet learned from heartbeats"
     if leader is not None:
         for node, s in status.items():
             if s["leader"] != leader:
