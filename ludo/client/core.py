@@ -12,6 +12,9 @@ finds the (possibly new) GM of its game by broadcast (FIND_GAME), joins again
 with its token and re-sends its unconfirmed operation with the same `seq`
 (spec §7.3).
 
+The assignment (game_id, token, ...) can be saved to a token file; with
+`rejoin` the client skips the lobby and joins its game again from that file.
+
 Events on the `events` queue, as (kind, message): "lobby" (LOBBY_STATUS),
 "assigned" (the assignment), "state" (STATE), "result" (RESULT), "error"
 (ERROR), "reconnecting" (looking for the GM).
@@ -20,8 +23,10 @@ Events on the `events` queue, as (kind, message): "lobby" (LOBBY_STATUS),
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from ludo.game import rules
@@ -35,10 +40,13 @@ Event = tuple[str, dict[str, Any]]
 
 class ClientCore:
     def __init__(self, name: str, *, cluster: str = "ludo", discovery_port: int = 50555,
-                 broadcast: Sequence[str] = (), client_timeout: float = 10.0) -> None:
+                 broadcast: Sequence[str] = (), client_timeout: float = 10.0,
+                 token_file: str | Path | None = None, rejoin: bool = False) -> None:
         self.name = name
         self.cluster = cluster
         self.client_timeout = client_timeout
+        self.token_file = Path(token_file) if token_file else None
+        self.rejoin = rejoin
         self.discovery = Discovery(cluster, "client-" + uuid.uuid4().hex, discovery_port, broadcast, listen=False)
         self.events: asyncio.Queue[Event] = asyncio.Queue()
         self.assignment: dict[str, Any] | None = None  # game_id, player_id, color, token, gm
@@ -47,6 +55,7 @@ class ClientCore:
         self.pending: dict[str, Any] | None = None  # the operation sent and not yet confirmed
         self._seq = 0
         self._writer: asyncio.StreamWriter | None = None
+        self._changed = asyncio.Event()  # a new STATE or RESULT arrived (for autoplay)
 
     @property
     def player_id(self) -> int | None:
@@ -58,7 +67,13 @@ class ClientCore:
         """Play one game: lobby, assignment, game. Returns when the game is over."""
         await self.discovery.start()
         try:
-            await self._lobby()
+            if self.rejoin:
+                if self.token_file is None:
+                    raise ValueError("rejoin needs a token file")
+                self.assignment = json.loads(self.token_file.read_text(encoding="utf-8"))
+                self._publish("assigned", self.assignment)
+            else:
+                await self._lobby()
             await self._play()
         finally:
             self.discovery.close()
@@ -79,6 +94,14 @@ class ClientCore:
         if state.phase == rules.AWAIT_ROLL:
             return self.roll()
         return self.move(choose_move(state))
+
+    async def autoplay(self, delay: float) -> None:
+        """Play our turns like the bot, `delay` seconds after every change (`--bot`)."""
+        while True:
+            await self._changed.wait()
+            self._changed.clear()
+            await asyncio.sleep(delay)
+            self.bot_action()
 
     def _operate(self, kind: str, **fields: Any) -> bool:
         """Send an operation with the next seq; only one operation may be pending."""
@@ -130,6 +153,8 @@ class ClientCore:
         gm["host"] = gm.get("host") or leader_host  # null host: the GM is the leader itself
         self.assignment = {"game_id": msg["game_id"], "player_id": msg["player_id"],
                            "color": msg["color"], "token": msg["token"], "gm": gm}
+        if self.token_file is not None:
+            self.token_file.write_text(json.dumps(self.assignment), encoding="utf-8")
         self._publish("assigned", self.assignment)
 
     # ------------------------------------------------------------------ game
@@ -138,7 +163,8 @@ class ClientCore:
         """Play until the game is over, reconnecting through FIND_GAME when the GM is lost."""
         assert self.assignment is not None
         gm = self.assignment["gm"]
-        target: Address | None = (gm["host"], gm["port"])
+        # After a restart (rejoin) the game may have moved: look for its GM first.
+        target: Address | None = None if self.rejoin else (gm["host"], gm["port"])
         while True:
             if target is None:
                 self._publish("reconnecting", {"game_id": self.assignment["game_id"]})
@@ -191,6 +217,7 @@ class ClientCore:
                 elif msg["type"] == "RESULT":
                     if self.pending is not None and msg.get("seq") == self.pending["seq"]:
                         self.pending = None
+                    self._changed.set()
                     self._publish("result", msg)
                 elif msg["type"] == "ERROR":
                     self._publish("error", msg)
@@ -206,6 +233,7 @@ class ClientCore:
         self.view, self.version = msg["state"], msg["version"]
         me = self.view["players"][self.player_id]
         self._seq = max(self._seq, me["last_seq"])  # continue after the last executed seq
+        self._changed.set()
         self._publish("state", msg)
 
     # --------------------------------------------------------------- helpers
