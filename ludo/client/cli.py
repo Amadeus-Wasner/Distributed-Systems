@@ -8,6 +8,7 @@ piece, q quits. stdin is read in a daemon thread, because Windows cannot wait
 for console input in the asyncio event loop. With `--bot` the client plays
 its turns itself with the bot strategy. `--token-file` saves the game
 assignment; after a crash, `--rejoin` joins the same game again with it.
+The exit code is 1 if the game cannot be found (finished or lost), else 0.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import sys
 import threading
 from typing import Any
 
-from ludo.client.core import ClientCore
+from ludo.client.core import ClientCore, GameNotFound
 from ludo.game import rules
 from ludo.log import setup_logging
 
@@ -126,6 +127,8 @@ async def play(args: argparse.Namespace) -> int:
     except asyncio.CancelledError:
         print("bye")
         return 0
+    except GameNotFound:
+        return 1  # the "error" event says why
     finally:
         for task in helpers:
             task.cancel()

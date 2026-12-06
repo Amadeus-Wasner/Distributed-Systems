@@ -14,6 +14,9 @@ with its token and re-sends its unconfirmed operation with the same `seq`
 
 The assignment (game_id, token, ...) can be saved to a token file; with
 `rejoin` the client skips the lobby and joins its game again from that file.
+If no server answers FIND_GAME for `find_timeout` (default
+max(30 s, 3 * client_timeout)), the game is over or lost: the client publishes
+an "error" event and `run()` raises `GameNotFound`.
 
 Events on the `events` queue, as (kind, message): "lobby" (LOBBY_STATUS),
 "assigned" (the assignment), "state" (STATE), "result" (RESULT), "error"
@@ -37,14 +40,22 @@ from ludo.discovery import Discovery
 Address = tuple[str, int]
 Event = tuple[str, dict[str, Any]]
 
+GAME_NOT_FOUND = "game not found (finished or lost)"
+
+
+class GameNotFound(Exception):
+    """No server answered FIND_GAME for the game within `find_timeout`."""
+
 
 class ClientCore:
     def __init__(self, name: str, *, cluster: str = "ludo", discovery_port: int = 50555,
                  broadcast: Sequence[str] = (), client_timeout: float = 10.0,
-                 token_file: str | Path | None = None, rejoin: bool = False) -> None:
+                 token_file: str | Path | None = None, rejoin: bool = False,
+                 find_timeout: float | None = None) -> None:
         self.name = name
         self.cluster = cluster
         self.client_timeout = client_timeout
+        self.find_timeout = max(30.0, 3 * client_timeout) if find_timeout is None else find_timeout
         self.token_file = Path(token_file) if token_file else None
         self.rejoin = rejoin
         self.discovery = Discovery(cluster, "client-" + uuid.uuid4().hex, discovery_port, broadcast, listen=False)
@@ -64,7 +75,9 @@ class ClientCore:
     # ------------------------------------------------------------ public API
 
     async def run(self) -> None:
-        """Play one game: lobby, assignment, game. Returns when the game is over."""
+        """Play one game: lobby, assignment, game. Returns when the game is over.
+
+        Raises `GameNotFound` if the game cannot be found any more."""
         await self.discovery.start()
         try:
             if self.rejoin:
@@ -174,11 +187,14 @@ class ClientCore:
             target = None
 
     async def _find_game(self) -> Address:
-        """Broadcast FIND_GAME about every second; take the answer with the highest version."""
+        """Broadcast FIND_GAME about every second; take the answer with the highest version.
+
+        Gives up with `GameNotFound` after `find_timeout` without an answer."""
         assert self.assignment is not None
         game_id = self.assignment["game_id"]
         request = self._msg("FIND_GAME", game_id=game_id, **{"from": self.discovery.uuid})
-        while True:
+        deadline = asyncio.get_running_loop().time() + self.find_timeout
+        while asyncio.get_running_loop().time() < deadline:
             replies = await self.discovery.collect(request, "GAME_HERE", rounds=1, interval=0.5)
             found = [(int(msg["version"]), addr[0], int(msg["port"]))
                      for msg, addr in replies if msg.get("game_id") == game_id]
@@ -186,6 +202,8 @@ class ClientCore:
                 _, host, port = max(found)
                 return host, port
             await asyncio.sleep(0.5)
+        self._publish("error", {"game_id": game_id, "error": GAME_NOT_FOUND})
+        raise GameNotFound(f"{GAME_NOT_FOUND}: {game_id}")
 
     async def _session(self, target: Address) -> bool:
         """One connection to a GM: JOIN_GAME, then play. True when the game is finished."""
