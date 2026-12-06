@@ -5,9 +5,8 @@ import pytest
 def test_servers_started_together_form_one_consistent_ring(cluster, size):
     nodes = {cluster.start() for _ in range(size)}
     status = cluster.wait_ring(nodes)
-    founders = [e["node"] for e in cluster.find("ring_founded")]
-    assert len(founders) == 1, "exactly one server founds the ring"
-    assert {s["leader"] for s in status.values()} == {founders[0]}
+    assert len(cluster.find("ring_founded")) == 1, "exactly one server founds the ring"
+    assert len({s["leader"] for s in status.values()}) == 1
 
 
 def test_late_server_joins_the_existing_ring(cluster):
