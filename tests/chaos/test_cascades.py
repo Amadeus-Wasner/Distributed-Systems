@@ -51,7 +51,7 @@ def test_crash_right_after_a_join_started_an_election(cluster, watcher, victim):
     nodes = start_ring(cluster, 4)
     leader = max(nodes)
     mark = cluster.mark()
-    joiner = cluster.start(uid("f"))
+    joiner = cluster.start(uid("ffffffff"))
     cluster.wait_for("election_started", joiner, since=mark, where=lambda e: e["reason"] == "join")
     dead = joiner if victim == "joiner" else leader
     cluster.kill(dead)

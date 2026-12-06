@@ -6,6 +6,8 @@ confirmed, and (with the `watcher` fixture) that no converged ring ever had two
 leaders.
 """
 
+import time
+
 import pytest
 
 from ludo.game import rules
@@ -37,8 +39,10 @@ def test_leader_that_is_also_gm_crashes_election_and_takeover_at_once(cluster, c
 
 
 def test_gm_crash_between_roll_and_move_reuses_the_pending_roll(cluster, clients, watcher):
-    nodes = start_ring(cluster, 3, *GAME)
-    human = clients.start("H", bot=False)  # the other seat gets a server bot after lobby_timeout
+    # client_timeout 4 s: the new GM waits that long for the human before its bot plays for
+    # him, which gives the client time to find the new GM (the client's timeout must not be shorter)
+    nodes = start_ring(cluster, 3, *GAME, "--client-timeout", "4")
+    human = clients.start("H", bot=False, client_timeout=4.0)  # the other seat gets a server bot
     gm = human.wait_for("assigned", timeout=30)["gm"]["uuid"]
     holder = cluster.status()[gm]["right"]
     rolled = drive_to_move(human)  # our roll is confirmed, the move is still open
@@ -73,7 +77,7 @@ def test_server_joins_during_a_game_then_the_gm_crashes(cluster, clients, watche
     old_holder = cluster.status()[gm]["right"]
 
     mark = cluster.mark()
-    newcomer = cluster.start(uid("0"), *GAME)  # lowest UUID: the GM stays the leader
+    newcomer = cluster.start(uid("00000000"), *GAME)  # lowest UUID: the GM stays the leader
     joined = cluster.wait_for("joined_ring", newcomer, since=mark)
     assert joined["left"] == gm  # a joiner is inserted after the leader, the GM's right changes
     # spec §5.2 step 6, §7.2: the GM re-replicates to its new right, the old holder drops the backup
@@ -182,7 +186,7 @@ def test_burst_of_joins_during_a_game_then_the_gm_crashes(cluster, clients, watc
     nodes = start_ring(cluster, 2, *GAME)
     pair, game_id, gm = start_game(cluster, clients, ("A", "B"), progress=10)
     mark = cluster.mark()
-    joiners = {cluster.start(uid("0" + str(i)), *GAME) for i in range(3)}  # below the GM
+    joiners = {cluster.start(uid("0000000" + str(i)), *GAME) for i in range(3)}  # below the GM
     all_nodes = nodes | joiners
     status = cluster.wait_ring(all_nodes, leader=gm, timeout=30)
     holder = wait_backed_up(cluster, gm, game_id)
@@ -197,3 +201,37 @@ def test_burst_of_joins_during_a_game_then_the_gm_crashes(cluster, clients, watc
     cluster.wait_ring(rest, leader=max(rest))
     finish(pair, game_id)
     assert_no_confirmed_state_lost(cluster, gm, takeover)
+
+
+def test_operation_executed_but_not_confirmed_before_the_gm_crash_is_not_executed_again(cluster, clients, watcher):
+    """The GM executes a ROLL and sends the backup, but crashes before the acknowledgement: the
+    client never got a confirmation. The backup holder had the change (it was only slow), takes
+    over with it, and the client's re-sent ROLL (same seq) is answered as a duplicate (§7.1, §7.3)."""
+    nodes = start_ring(cluster, 3, *GAME, "--client-timeout", "4")
+    human = clients.start("H", bot=False, client_timeout=4.0)
+    assigned = human.wait_for("assigned", timeout=30)
+    gm, pid = assigned["gm"]["uuid"], assigned["player_id"]
+    holder = cluster.status()[gm]["right"]
+    start = human.wait_for("state")  # version 0: seat 0 (us, first in the lobby) has to roll
+    assert start["state"]["turn"] == pid and start["state"]["phase"] == rules.AWAIT_ROLL
+
+    mark = cluster.mark()
+    cluster.suspend(holder)  # shorter than hb_timeout: slow, not suspected
+    try:
+        assert human.call(human.core.roll)
+        time.sleep(0.2)  # the GM executes the roll and sends the backup into the holder's buffer
+        cluster.kill(gm)
+    finally:
+        cluster.resume(holder)
+    assert human.find("result") == []  # never confirmed
+    takeover = cluster.wait_for("game_takeover", holder, since=mark)
+    assert takeover["version"] == start["version"] + 1  # the unconfirmed roll survived in the backup
+    result = human.wait_for("result")  # the answer to the re-sent ROLL
+    assert result["ok"] and result["seq"] == 1
+    human.wait_for("state", where=lambda m: m["version"] >= takeover["version"])
+
+    by_version = check_game([human])  # the roll (pid, 1) is in the history exactly once
+    rolls = [v for v, s in by_version.items() if (s["last"] or {}).get("seq") == 1]
+    assert rolls == [start["version"] + 1]
+    assert cluster.find("rejoin", since=mark) == []
+    cluster.wait_ring(nodes - {gm}, leader=max(nodes - {gm}))
