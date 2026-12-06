@@ -6,11 +6,15 @@ its game over TCP. The terminal client and the web adapter only read `events`
 and call `roll()` and `move()`.
 
 Concept (lecture 05/06): at-most-once requests. Every operation gets a new
-sequence number `seq`; the GM executes each `seq` at most once.
+sequence number `seq`; the GM executes each `seq` at most once. If the
+connection to the GM breaks or stays silent for `client_timeout`, the client
+finds the (possibly new) GM of its game by broadcast (FIND_GAME), joins again
+with its token and re-sends its unconfirmed operation with the same `seq`
+(spec §7.3).
 
 Events on the `events` queue, as (kind, message): "lobby" (LOBBY_STATUS),
 "assigned" (the assignment), "state" (STATE), "result" (RESULT), "error"
-(ERROR or a local problem).
+(ERROR), "reconnecting" (looking for the GM).
 """
 
 from __future__ import annotations
@@ -131,10 +135,31 @@ class ClientCore:
     # ------------------------------------------------------------------ game
 
     async def _play(self) -> None:
+        """Play until the game is over, reconnecting through FIND_GAME when the GM is lost."""
         assert self.assignment is not None
         gm = self.assignment["gm"]
-        if not await self._session((gm["host"], gm["port"])):
-            self._publish("error", {"error": "lost the connection to the game master"})
+        target: Address | None = (gm["host"], gm["port"])
+        while True:
+            if target is None:
+                self._publish("reconnecting", {"game_id": self.assignment["game_id"]})
+                target = await self._find_game()
+            if await self._session(target):
+                return
+            target = None
+
+    async def _find_game(self) -> Address:
+        """Broadcast FIND_GAME about every second; take the answer with the highest version."""
+        assert self.assignment is not None
+        game_id = self.assignment["game_id"]
+        request = self._msg("FIND_GAME", game_id=game_id, **{"from": self.discovery.uuid})
+        while True:
+            replies = await self.discovery.collect(request, "GAME_HERE", rounds=1, interval=0.5)
+            found = [(int(msg["version"]), addr[0], int(msg["port"]))
+                     for msg, addr in replies if msg.get("game_id") == game_id]
+            if found:
+                _, host, port = max(found)
+                return host, port
+            await asyncio.sleep(0.5)
 
     async def _session(self, target: Address) -> bool:
         """One connection to a GM: JOIN_GAME, then play. True when the game is finished."""
@@ -145,6 +170,7 @@ class ClientCore:
         except (OSError, TimeoutError):
             return False
         self._writer = writer
+        joined = False
         try:
             self._send(self._msg("JOIN_GAME", game_id=self.assignment["game_id"], token=self.assignment["token"]))
             while True:
@@ -156,6 +182,10 @@ class ClientCore:
                     self._send(self._msg("PONG"))
                 elif msg["type"] == "STATE":
                     self._on_state(msg)
+                    if not joined:  # the answer to JOIN_GAME
+                        joined = True
+                        if self.pending is not None:
+                            self._send(self.pending)  # unconfirmed: re-send with the same seq
                     if self.view is not None and self.view["phase"] == rules.FINISHED:
                         return True
                 elif msg["type"] == "RESULT":
@@ -164,6 +194,8 @@ class ClientCore:
                     self._publish("result", msg)
                 elif msg["type"] == "ERROR":
                     self._publish("error", msg)
+                    if not joined:
+                        return False  # e.g. the server does not host the game (any more)
         except (OSError, TimeoutError, ProtocolError):
             return False
         finally:
