@@ -46,9 +46,9 @@ def start_game(cluster: Cluster, clients: Any, names: tuple[str, str], *,
     return pair, game_id, gm
 
 
-def replicated_versions(cluster: Cluster, gm: str, game_id: str) -> list[int]:
+def replicated_versions(cluster: Cluster, gm: str, game_id: str, since: int = 0) -> list[int]:
     """Versions the GM confirmed (it emits `replicated` only after the BACKUP_ACK, spec §7.1)."""
-    return [e["version"] for e in cluster.find("replicated", gm, where=lambda e: e["game_id"] == game_id)]
+    return [e["version"] for e in cluster.find("replicated", gm, since=since, where=lambda e: e["game_id"] == game_id)]
 
 
 def assert_no_confirmed_state_lost(cluster: Cluster, old_gm: str, takeover: dict[str, Any]) -> None:
@@ -57,6 +57,18 @@ def assert_no_confirmed_state_lost(cluster: Cluster, old_gm: str, takeover: dict
     assert confirmed, "the old GM confirmed nothing"
     assert takeover["version"] >= max(confirmed), \
         f"takeover at version {takeover['version']}, but the old GM confirmed {max(confirmed)}"
+
+
+def assert_confirmations_backed(cluster: Cluster, gm: str, game_id: str, since: int = 0) -> None:
+    """Every version the GM confirmed with backup holder X was stored by X first (spec §7.1:
+    confirm only after BACKUP_ACK; §7.2: the holder acknowledges the version it holds). Compares
+    versions, not timestamps of different processes."""
+    stored: dict[str, int] = {}
+    for e in cluster.find("backup_stored", since=since, where=lambda e: e["game_id"] == game_id and e["gm"] == gm):
+        stored[e["node"]] = max(stored.get(e["node"], -1), e["version"])
+    for e in cluster.find("replicated", gm, since=since, where=lambda e: e["game_id"] == game_id):
+        if e["backup"] is not None:
+            assert stored.get(e["backup"], -1) >= e["version"],                 f"{gm[:8]} confirmed version {e['version']} with backup {e['backup'][:8]}, which never stored it"
 
 
 def wait_backed_up(cluster: Cluster, gm: str, game_id: str, timeout: float = 20) -> str:

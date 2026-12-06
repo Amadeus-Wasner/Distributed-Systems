@@ -192,6 +192,11 @@ class Cluster:
                     if e["event"] == event and (node is None or e["node"] == node)
                     and (where is None or where(e))]
 
+    def events_of(self, node: str, since: int = 0) -> list[Event]:
+        """All events of one server in the order it emitted them (one process: no clock comparison)."""
+        with self._cond:
+            return [e for e in self.events[since:] if e["node"] == node]
+
     def wait_for(self, event: str, node: str | None = None, since: int = 0,
                  where: Callable[[Event], bool] | None = None, timeout: float = 20) -> Event:
         """Wait until a matching event has been emitted and return the first one."""

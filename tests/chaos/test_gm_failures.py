@@ -13,7 +13,8 @@ import pytest
 from ludo.game import rules
 from tests.chaos.checks import check_game, finish
 from tests.chaos.helpers import (
-    GAME, assert_no_confirmed_state_lost, drive_to_move, start_game, start_ring, uid, wait_backed_up, wait_new,
+    GAME, assert_confirmations_backed, assert_no_confirmed_state_lost, drive_to_move,
+    replicated_versions, start_game, start_ring, uid, wait_backed_up, wait_new,
 )
 
 
@@ -117,11 +118,14 @@ def test_suspended_gm_is_taken_over_and_the_zombie_confirms_nothing(cluster, cli
     cluster.wait_for("rejoin", gm, since=mark)
     finish(pair, game_id)
 
-    # spec §5.5: after the takeover the zombie got no change acknowledged, so it confirmed none
-    late = cluster.find("replicated", gm, since=mark,
-                        where=lambda e: e["game_id"] == game_id and e["ts"] >= takeover["ts"])
-    assert late == [], f"the zombie confirmed versions {[e['version'] for e in late]}"
+    # spec §5.5: the zombie gets no version acknowledged that the new GM does not have. It may
+    # still process an acknowledgement its holder sent before the takeover (that version is in
+    # the backup), so the check is per version, not by time: everything the old GM ever
+    # confirmed is at most the takeover version, and was stored by the holder it named.
     assert_no_confirmed_state_lost(cluster, gm, takeover)
+    assert_confirmations_backed(cluster, gm, game_id)
+    after_suspend = replicated_versions(cluster, gm, game_id, since=mark)
+    assert all(v <= takeover["version"] for v in after_suspend),         f"the zombie confirmed {after_suspend}, beyond the takeover at {takeover['version']}"
     finished = cluster.find("game_finished", where=lambda e: e["game_id"] == game_id)
     assert {e["node"] for e in finished} == {holder}  # the clients ended up at the new GM
     cluster.wait_ring(nodes, leader=max(nodes))  # the zombie rejoined and is the highest UUID again
@@ -170,13 +174,18 @@ def test_suspended_backup_holder_is_replaced_and_the_game_goes_on(cluster, clien
     cluster.wait_for("rejoin", holder, since=mark)
     finish(pair, game_id)
     assert cluster.find("game_takeover", since=mark) == []
-    # between the repair and the zombie's rejoin (it may become the GM's right again)
-    # no confirmation counted an acknowledgement of the zombie
-    repaired = cluster.find("ring_repaired", next_holder, since=mark)[0]
-    rejoined = cluster.wait_for("joined_ring", holder, since=mark)
-    late = cluster.find("replicated", gm, since=mark,
-                        where=lambda e: repaired["ts"] < e["ts"] < rejoined["ts"] and e["backup"] == holder)
-    assert late == []
+    # In the GM's own event order (one process, so no clock comparison): once its right is the
+    # new holder, no confirmation counts the zombie, until the zombie may become its right again
+    # after rejoining. And every confirmation was stored by the holder it names.
+    own = cluster.events_of(gm, since=mark)
+    assert any(e["event"] == "neighbours" and e["right"] == next_holder for e in own)
+    right = holder
+    for e in own:
+        if e["event"] == "neighbours":
+            right = e["right"]
+        elif e["event"] == "replicated" and e["game_id"] == game_id and right == next_holder:
+            assert e["backup"] == next_holder, f"confirmation of version {e['version']} counted the zombie"
+    assert_confirmations_backed(cluster, gm, game_id)
     cluster.wait_ring(nodes, leader=max(nodes))
 
 
@@ -204,34 +213,54 @@ def test_burst_of_joins_during_a_game_then_the_gm_crashes(cluster, clients, watc
 
 
 def test_operation_executed_but_not_confirmed_before_the_gm_crash_is_not_executed_again(cluster, clients, watcher):
-    """The GM executes a ROLL and sends the backup, but crashes before the acknowledgement: the
-    client never got a confirmation. The backup holder had the change (it was only slow), takes
-    over with it, and the client's re-sent ROLL (same seq) is answered as a duplicate (§7.1, §7.3)."""
-    nodes = start_ring(cluster, 3, *GAME, "--client-timeout", "4")
+    """The GM executes a ROLL and its backup holder stores it, but the GM crashes before it
+    processes the BACKUP_ACK: the client never got a confirmation. The holder takes over with
+    the change, and the client's re-sent ROLL (same seq) is answered as a duplicate (§7.1, §7.3).
+
+    How the precondition is established: the holder is suspended (it is slow, not suspected:
+    hb_timeout is raised to 4 s for this test), the client rolls, then the GM is suspended too
+    and the holder resumed. The holder's `backup_stored` of the new version proves that the GM
+    executed the roll and replicated it; the GM, still suspended, cannot have confirmed it. Then
+    the GM is killed. If the holder never stores the version, the test fails with a message
+    saying the scenario was not set up (instead of testing something else)."""
+    timing = ("--hb-timeout", "4", "--client-timeout", "4")
+    nodes = start_ring(cluster, 3, *GAME, *timing)
     human = clients.start("H", bot=False, client_timeout=4.0)
     assigned = human.wait_for("assigned", timeout=30)
     gm, pid = assigned["gm"]["uuid"], assigned["player_id"]
     holder = cluster.status()[gm]["right"]
     start = human.wait_for("state")  # version 0: seat 0 (us, first in the lobby) has to roll
     assert start["state"]["turn"] == pid and start["state"]["phase"] == rules.AWAIT_ROLL
+    version = start["version"] + 1
 
     mark = cluster.mark()
-    cluster.suspend(holder)  # shorter than hb_timeout: slow, not suspected
+    cluster.suspend(holder)
     try:
         assert human.call(human.core.roll)
-        time.sleep(0.2)  # the GM executes the roll and sends the backup into the holder's buffer
-        cluster.kill(gm)
+        # Give the GM time to execute the roll and send the backup into the holder's socket.
+        # Not an assertion: the precondition is checked below with the holder's own event.
+        time.sleep(1.0)
+        cluster.suspend(gm)
     finally:
         cluster.resume(holder)
-    assert human.find("result") == []  # never confirmed
-    takeover = cluster.wait_for("game_takeover", holder, since=mark)
-    assert takeover["version"] == start["version"] + 1  # the unconfirmed roll survived in the backup
-    result = human.wait_for("result")  # the answer to the re-sent ROLL
+    try:
+        cluster.wait_for("backup_stored", holder, since=mark, timeout=10,
+                         where=lambda e: e["game_id"] == assigned["game_id"] and e["version"] == version)
+    except AssertionError as exc:
+        raise AssertionError("scenario not established: the holder never stored the executed roll "
+                             f"(version {version}) before the GM was stopped") from exc
+    assert replicated_versions(cluster, gm, assigned["game_id"], since=mark) == []  # GM confirmed nothing
+    cluster.kill(gm)  # it never processes the holder's BACKUP_ACK
+    assert human.find("result") == []  # the client never got a confirmation
+
+    takeover = cluster.wait_for("game_takeover", holder, since=mark, timeout=30)
+    assert takeover["version"] == version  # the unconfirmed roll survived in the backup
+    result = human.wait_for("result", timeout=30)  # the answer to the re-sent ROLL
     assert result["ok"] and result["seq"] == 1
-    human.wait_for("state", where=lambda m: m["version"] >= takeover["version"])
+    human.wait_for("state", where=lambda m: m["version"] >= version)
 
     by_version = check_game([human])  # the roll (pid, 1) is in the history exactly once
     rolls = [v for v, s in by_version.items() if (s["last"] or {}).get("seq") == 1]
-    assert rolls == [start["version"] + 1]
+    assert rolls == [version]
     assert cluster.find("rejoin", since=mark) == []
-    cluster.wait_ring(nodes - {gm}, leader=max(nodes - {gm}))
+    cluster.wait_ring(nodes - {gm}, leader=max(nodes - {gm}), timeout=30)
