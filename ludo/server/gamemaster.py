@@ -172,6 +172,7 @@ class Game:
     inbox: asyncio.Queue[Item] = field(default_factory=asyncio.Queue)  # work for the worker task
     conns: dict[int, Connection] = field(default_factory=dict)  # player_id -> client connection
     confirmed_version: int | None = None  # the latest version the clients may see
+    committed: asyncio.Event = field(default_factory=asyncio.Event)  # version 0 is replicated
     acked_version: int = -1  # the latest version our current right has acknowledged
     acked: asyncio.Event = field(default_factory=asyncio.Event)
     started: bool = False  # False: still waiting for the human players to join
@@ -197,11 +198,22 @@ class GameMaster:
         """A server accepts a game offer only if it hosts no game (spec §2)."""
         return not self.games
 
-    def create(self, game_id: str, players: list[dict[str, Any]]) -> None:
-        """Host a new game that we accepted (spec §6)."""
+    async def create(self, game_id: str, players: list[dict[str, Any]]) -> bool:
+        """Host a new game that we accepted (spec §6 step 4).
+
+        Returns True once version 0 is replicated (our current right acknowledged
+        it), so the game survives our crash from now on and may be announced.
+        Returns False if the game was dropped before, because we left the ring."""
         game = Game(Session.new(game_id, players))
         game.orphan_deadline = self._now() + self.timings.orphan_timeout
         self._start(game)
+        assert game.task is not None
+        committed = asyncio.ensure_future(game.committed.wait())
+        try:
+            await asyncio.wait({committed, game.task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            committed.cancel()
+        return game.committed.is_set() and self.games.get(game_id) is game
 
     def take_over(self, backup: Backup) -> None:
         """Our left crashed and we hold its backup: we are the new GM (spec §7.3).
@@ -400,6 +412,7 @@ class GameMaster:
         session = game.session
         await self._replicate(game)
         game.confirmed_version = session.version
+        game.committed.set()
         state = self._state(game)
         for conn in list(game.conns.values()):
             conn.send(state)

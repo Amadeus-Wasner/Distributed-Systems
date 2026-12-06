@@ -11,7 +11,10 @@ server that accepts sends GAME_ACCEPTED on around the ring until it reaches
 the leader (the `origin`). An offer that comes back to the origin found no
 free server. Assumption: ring messages are delivered in FIFO order to the
 right; a message can be lost when a neighbour crashes, hence the offer
-timeout and retry with a new game_id.
+timeout and retry with a new game_id. A server announces a game it accepted
+(GAME_ACCEPTED, or GAME_ASSIGNED on the leader) only after its right has
+acknowledged the backup of version 0, so an announced game survives the
+crash or exclusion of its GM.
 
 The lobby is not replicated: if the leader crashes, its clients find the new
 leader by broadcast and say HELLO again. They notice the crash because the
@@ -66,6 +69,7 @@ class Lobbies:
         self.lobbies: set[Lobby] = set()  # all lobbies not yet placed, the open one included
         self.placing: dict[str, asyncio.Future[NodeInfo | None]] = {}  # game_id -> GM or None (returned)
         self.seen: deque[tuple[str, str]] = deque(maxlen=SEEN_KEEP)
+        self.accepting: set[asyncio.Task[None]] = set()  # offers accepted, version 0 not yet replicated
 
     # ----------------------------------------------------------- leader
 
@@ -131,10 +135,11 @@ class Lobbies:
         while True:
             game_id = uuid.uuid4().hex[:8]
             if self.gm.free:
-                self.gm.create(game_id, players)
-                self.events.emit("game_accepted", game_id=game_id, origin=self.ring.uuid)
-                self._assign(lobby, game_id, players, self.ring.me())
-                return
+                if await self.gm.create(game_id, players):  # version 0 is replicated
+                    self.events.emit("game_accepted", game_id=game_id, origin=self.ring.uuid)
+                    self._assign(lobby, game_id, players, self.ring.me())
+                    return
+                continue  # dropped: we left the ring, and close() cancels this task
             reply: asyncio.Future[NodeInfo | None] = loop.create_future()
             self.placing[game_id] = reply
             self.ring.send(self.ring.msg("LOBBY_OFFER", game_id=game_id, players=players, origin=self.ring.uuid))
@@ -193,13 +198,21 @@ class Lobbies:
         if not self._first_time("LOBBY_OFFER", game_id):
             return
         if self.gm.free:
-            self.gm.create(game_id, msg["players"])
-            self.events.emit("game_accepted", game_id=game_id, origin=origin)
-            self._first_time("GAME_ACCEPTED", game_id)
-            self.ring.send(self.ring.msg("GAME_ACCEPTED", game_id=game_id, gm=self.ring.me().to_dict(),
-                                         origin=origin))
+            task = asyncio.create_task(self._accept(game_id, msg["players"], origin))
+            self.accepting.add(task)
+            task.add_done_callback(self.accepting.discard)
+            task.add_done_callback(_log_failure)
         else:
             self.ring.send(self.ring.msg("LOBBY_OFFER", game_id=game_id, players=msg["players"], origin=origin))
+
+    async def _accept(self, game_id: str, players: list[dict[str, Any]], origin: str) -> None:
+        """Host the offered game; announce it only once version 0 is replicated (spec §6 step 4)."""
+        if not await self.gm.create(game_id, players):
+            return  # we left the ring first: nothing was announced, the leader's retry covers it
+        self.events.emit("game_accepted", game_id=game_id, origin=origin)
+        self._first_time("GAME_ACCEPTED", game_id)
+        self.ring.send(self.ring.msg("GAME_ACCEPTED", game_id=game_id, gm=self.ring.me().to_dict(),
+                                     origin=origin))
 
     def on_game_accepted(self, msg: dict[str, Any]) -> None:
         """Pass GAME_ACCEPTED on to the right until it reaches the leader that made the offer."""

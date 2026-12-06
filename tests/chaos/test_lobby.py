@@ -1,16 +1,8 @@
 """Chaos: the leader is wrongly suspected while a client waits in its lobby (spec §1, §5.5, §6)."""
 
-import pytest
-
 from tests.chaos.helpers import GAME, start_ring
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: a zombie leader whose lobby timed out during its suspension places the game on itself "
-    "and sends GAME_ASSIGNED before it learns it was excluded (NOT_YOUR_RIGHT); it then drops "
-    "the game, so the client's game is lost (GameNotFound) although no server crashed. "
-    "Spec §1/§5.5 vs. §6 steps 4-5: the assignment is sent before the game's first state is "
-    "replicated."))
 def test_lobby_client_of_a_suspended_leader_still_gets_a_running_game(cluster, clients):
     nodes = start_ring(cluster, 3, *GAME, "--lobby-timeout", "1")
     leader = max(nodes)
