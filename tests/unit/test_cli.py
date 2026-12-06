@@ -1,6 +1,6 @@
 import pytest
 
-from ludo.client.cli import parse_args, render
+from ludo.client.cli import parse_args, render, user_text
 from ludo.game import rules
 from ludo.server.gamemaster import Session
 
@@ -42,3 +42,12 @@ def test_rejoin_needs_a_token_file():
     assert parse_args(["--name", "A", "--rejoin", "--token-file", "t.json"]).rejoin
     with pytest.raises(SystemExit):
         parse_args(["--rejoin"])
+
+
+def test_pieces_are_numbered_1_to_4_for_the_player():
+    state = rules.GameState(pieces=((5, -1, -1, -1), (-1,) * 4), turn=1)
+    v = view(state)
+    v["last"] = {"player": 0, "action": "move", "piece": 3, "seq": 4}
+    assert render(v, me=0).splitlines()[0] == "Alice moved piece 4"
+    assert user_text("piece 0 cannot move 6") == "piece 1 cannot move 6"
+    assert user_text("not your turn") == "not your turn"

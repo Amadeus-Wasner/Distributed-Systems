@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import sys
 import threading
 from typing import Any
@@ -41,6 +42,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+# ---------------------------------------------------------- piece numbers
+# Pieces are 0-3 in the protocol and the rules, 1-4 for the player. These
+# functions are the only place in the client that converts between the two.
+
+def piece_number(piece: int) -> int:
+    """Rules index (0-3) -> the number the player sees (1-4)."""
+    return piece + 1
+
+
+def piece_index(number: int) -> int:
+    """The number the player typed (1-4) -> rules index (0-3)."""
+    return number - 1
+
+
+def user_text(error: str) -> str:
+    """An error text from the GM (rule errors name pieces 0-3) as the player should see it."""
+    return re.sub(r"\bpiece (\d+)", lambda m: f"piece {piece_number(int(m[1]))}", error)
+
+
 # ------------------------------------------------------------------ board
 
 def render(view: dict[str, Any], me: int | None) -> str:
@@ -51,7 +71,8 @@ def render(view: dict[str, Any], me: int | None) -> str:
         lines.append(_describe(view["last"], players))
     for p in players:
         seat = p["player_id"]
-        pieces = " ".join(_piece(i + 1, progress, seat) for i, progress in enumerate(view["pieces"][seat]))
+        pieces = " ".join(_piece(piece_number(i), progress, seat)
+                          for i, progress in enumerate(view["pieces"][seat]))
         tags = [t for t, on in (("you", seat == me), ("bot", not p["human"]),
                                 ("absent", p["human"] and not p["present"])) if on]
         arrow = ">" if seat == view["turn"] and view["phase"] != rules.FINISHED else " "
@@ -72,7 +93,7 @@ def _describe(last: dict[str, Any], players: list[dict[str, Any]]) -> str:
     name = players[last["player"]]["name"]
     if last["action"] == "roll":
         return f"{name} rolled {last['value']}"
-    return f"{name} moved piece {last['piece'] + 1}"
+    return f"{name} moved piece {piece_number(last['piece'])}"
 
 
 def _prompt(view: dict[str, Any], me: int | None) -> str:
@@ -85,7 +106,7 @@ def _prompt(view: dict[str, Any], me: int | None) -> str:
     if view["phase"] == rules.AWAIT_ROLL:
         return "your turn: press Enter to roll"
     legal = rules.legal_moves(rules.from_dict(view), view["roll"])
-    return f"you rolled {view['roll']}: move piece {' / '.join(str(p + 1) for p in legal)}"
+    return f"you rolled {view['roll']}: move piece {' / '.join(str(piece_number(p)) for p in legal)}"
 
 
 # ------------------------------------------------------------------- loop
@@ -126,9 +147,9 @@ def print_event(core: ClientCore, kind: str, msg: dict[str, Any]) -> None:
     elif kind == "state":
         print(f"\n[version {msg['version']}]\n{render(msg['state'], core.player_id)}")
     elif kind == "result" and not msg["ok"]:
-        print(f"not possible: {msg['error']}")
+        print(f"not possible: {user_text(msg['error'])}")
     elif kind == "error":
-        print(f"error: {msg.get('error')}")
+        print(f"error: {user_text(str(msg.get('error')))}")
     elif kind == "reconnecting":
         print("looking for the game master ...")
     sys.stdout.flush()
@@ -152,7 +173,7 @@ async def commands(core: ClientCore, runner: asyncio.Task[None]) -> None:
         if line == "":
             sent = core.roll()
         elif line in ("1", "2", "3", "4"):
-            sent = core.move(int(line) - 1)
+            sent = core.move(piece_index(int(line)))
         else:
             print("Enter: roll, 1-4: move a piece, q: quit")
             continue
