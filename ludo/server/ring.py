@@ -35,6 +35,8 @@ class RingOwner(Protocol):
 
     def adopt_leader(self, leader: NodeInfo | None) -> None: ...
 
+    def deliver_local(self, msg: dict[str, Any]) -> None: ...
+
     async def on_tcp_message(self, msg: dict[str, Any], peer: str, reply: Reply | None) -> None: ...
 
 
@@ -106,8 +108,11 @@ class Ring:
         await self.owner.on_tcp_message(msg, peer, None)  # replies of our right neighbour
 
     def send(self, msg: dict[str, Any]) -> None:
-        """Send a ring message to the right neighbour."""
-        if self.link is not None:
+        """Send a ring message to the right neighbour; in a ring of one it is delivered
+        locally, without network (spec §3)."""
+        if self.is_me(self.right):
+            asyncio.get_running_loop().call_soon(self.owner.deliver_local, msg)
+        elif self.link is not None:
             self.link.send(msg)
 
     # -------------------------------------------------------- found and join

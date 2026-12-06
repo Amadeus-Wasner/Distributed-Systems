@@ -2,7 +2,9 @@
 
 The Node owns the parts of one server and connects them:
 - discovery.py: UDP broadcast discovery of other servers (R-1),
-- ring.py: ring membership: join and heartbeats.
+- ring.py: ring membership: join and heartbeats,
+- election.py: the LCR leader election (R-3), a pure state machine; the node
+  feeds it the ELECTION/LEADER messages and restarts it on timeout.
 It dispatches every incoming message to the part that is responsible for it.
 """
 
@@ -19,6 +21,7 @@ from ludo.config import Config
 from ludo.log import EventLog
 from ludo.protocol import MAX_LINE, NodeInfo, ProtocolError, encode, observe_hosts, read_message
 from ludo.server.discovery import Address, Discovery, Here, decide
+from ludo.server.election import LcrElection, Message
 from ludo.server.ring import Reply, Ring
 
 log = logging.getLogger("ludo.node")
@@ -31,6 +34,8 @@ class Node:
         self.uuid = config.uuid or uuid.uuid4().hex
         self.events = EventLog(self.uuid, config.events)
         self.leader: NodeInfo | None = None
+        self.election = LcrElection(self.uuid)
+        self.election_deadline: float | None = None  # restart if no LEADER by then
         self.discovery = Discovery(
             config.cluster, self.uuid, config.discovery_port, config.broadcast,
             listen=True, on_datagram=self.on_datagram)
@@ -46,8 +51,8 @@ class Node:
         self.events.emit("started", port=self.ring.port)
         self._spawn(self.enter_ring())
         try:
-            async with server:
-                await self.ring.heartbeat_loop()  # runs until cancelled (Ctrl-C)
+            async with server:  # runs until cancelled (Ctrl-C)
+                await asyncio.gather(self.ring.heartbeat_loop(), self._tick_loop())
         finally:
             self.discovery.close()
 
@@ -55,6 +60,12 @@ class Node:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._task_done)
+
+    async def _tick_loop(self) -> None:
+        """Periodic checks, every hb_interval / 2."""
+        while True:
+            await asyncio.sleep(self.timings.hb_interval / 2)
+            self._check_election_timeout()
 
     def _task_done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
@@ -78,12 +89,13 @@ class Node:
                 if ack is not None:
                     if ack.get("leader"):
                         self.set_leader(NodeInfo.from_dict(ack["leader"]))
+                    self.start_election("join")
                     return
             elif action == "wait":
                 await asyncio.sleep(1.0)  # a discovering server with a higher UUID founds the ring
             else:
                 self.ring.found()
-                self.set_leader(self.ring.me())
+                self.start_election("founded")  # in a ring of one this elects us at once
                 return
 
     def on_datagram(self, msg: dict[str, Any], addr: Address) -> None:
@@ -114,7 +126,7 @@ class Node:
         return ring.msg(
             "STATUS", uuid=self.uuid, state=ring.state, port=ring.port,
             left=uid(ring.left), right=uid(ring.right), left2=uid(ring.left2), leader=uid(self.leader),
-            games=[], backups=[])
+            participant=self.election.participant, games=[], backups=[])
 
     # ------------------------------------------------------------------ leader
 
@@ -127,9 +139,53 @@ class Node:
         return self.leader
 
     def adopt_leader(self, leader: NodeInfo | None) -> None:
-        """Leader announced in a heartbeat: adopted only if we have none (spec §5.3)."""
-        if self.leader is None and leader is not None:
+        """Leader announced in a heartbeat: adopted only if we have none and no
+        election is running (spec §5.3)."""
+        if self.leader is None and leader is not None and not self.election.participant:
             self.set_leader(leader)
+
+    # ---------------------------------------------------------- election (§5.6)
+
+    def start_election(self, reason: str) -> None:
+        """Triggers: founding a ring, joining it, the leader failed, election timeout."""
+        self.events.emit("election_started", reason=reason)
+        self._send_lcr(self.election.start(), leader_node=None)
+        self.election_deadline = asyncio.get_running_loop().time() + self.timings.election_timeout
+
+    def on_lcr_message(self, msg: dict[str, Any]) -> None:
+        """ELECTION or LEADER from our left, or from ourselves in a ring of one."""
+        if not self.ring.in_ring:
+            return
+        if msg["type"] == "ELECTION":
+            out = self.election.on_election(msg["uid"])
+        else:
+            out = self.election.on_leader(msg["uid"])
+        if not self.election.participant and self.election.leader is not None:  # election ended
+            winner = self.election.leader
+            self.set_leader(self.ring.me() if winner == self.uuid else NodeInfo.from_dict(msg["node"]))
+        self._send_lcr(out, leader_node=msg.get("node"))
+
+    def deliver_local(self, msg: dict[str, Any]) -> None:
+        """A ring message to ourselves (ring of one); only election messages do that."""
+        self.on_lcr_message(msg)
+
+    def _send_lcr(self, out: list[Message], leader_node: dict[str, Any] | None) -> None:
+        for kind, uid in out:
+            if kind == "ELECTION":
+                self.ring.send(self.ring.msg("ELECTION", uid=uid))
+            else:  # LEADER carries the leader's NodeInfo
+                node = self.ring.me().to_dict() if uid == self.uuid else leader_node
+                self.ring.send(self.ring.msg("LEADER", uid=uid, node=node))
+        if not self.election.participant:
+            self.election_deadline = None
+        elif self.election_deadline is None:
+            self.election_deadline = asyncio.get_running_loop().time() + self.timings.election_timeout
+
+    def _check_election_timeout(self) -> None:
+        """No LEADER within election_timeout (a crash or join during the election): start again."""
+        deadline = self.election_deadline
+        if self.ring.in_ring and self.election.participant and deadline is not None                 and asyncio.get_running_loop().time() > deadline:
+            self.start_election("timeout")
 
     # --------------------------------------------------------------------- TCP
 
@@ -169,6 +225,8 @@ class Node:
             self.ring.on_set_left(msg)
         elif kind == "HEARTBEAT":
             self._answer(reply, self.ring.on_heartbeat(msg))
+        elif kind in ("ELECTION", "LEADER"):
+            self.on_lcr_message(msg)
         else:
             log.debug("ignoring %s from %s", kind, peer)
 
