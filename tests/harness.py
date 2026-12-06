@@ -254,9 +254,10 @@ class TestClient:
 
     __test__ = False  # not a pytest test class
 
-    def __init__(self, clients: Clients, name: str, bot: bool, delay: float) -> None:
+    def __init__(self, clients: Clients, name: str, bot: bool, delay: float, **core_args: Any) -> None:
+        core_args.setdefault("client_timeout", CLIENT_TIMEOUT)
         self.core = ClientCore(name, cluster=clients.cluster.name, discovery_port=clients.cluster.port,
-                               broadcast=[BROADCAST], client_timeout=CLIENT_TIMEOUT)
+                               broadcast=[BROADCAST], **core_args)
         self.bot = bot
         self.delay = delay
         self.events: list[ClientEvent] = []
@@ -311,9 +312,29 @@ class TestClient:
                     raise AssertionError(f"{self.core.name}: timeout waiting for {kind}; last events: {tail}")
                 self._cond.wait(remaining)
 
+    def wait_any(self, kinds: tuple[str, ...], timeout: float = 20) -> ClientEvent:
+        """Wait for the first event of one of `kinds` and return it as (kind, message)."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                found = [(k, m) for k, m in self.events if k in kinds]
+                if found:
+                    return found[0]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(f"{self.core.name}: timeout waiting for one of {kinds}")
+                self._cond.wait(remaining)
+
     def states(self) -> list[dict[str, Any]]:
         """Every STATE message this client received, in order."""
         return self.find("state")
+
+    def call(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run `fn(*args)` on the clients' event loop (ClientCore is not thread-safe) and return its result."""
+        async def run() -> Any:
+            return fn(*args)
+
+        return asyncio.run_coroutine_threadsafe(run(), self._loop).result(10)
 
     def stop(self) -> None:
         """Stop the client abruptly: its connections are closed, like a crash."""
@@ -334,8 +355,9 @@ class Clients:
         self._thread.start()
         self.started: list[TestClient] = []
 
-    def start(self, name: str, bot: bool = True, delay: float = 0.05) -> TestClient:
-        client = TestClient(self, name, bot, delay)
+    def start(self, name: str, bot: bool = True, delay: float = 0.05, **core_args: Any) -> TestClient:
+        """Start a client; `core_args` go to ClientCore (e.g. token_file, rejoin)."""
+        client = TestClient(self, name, bot, delay, **core_args)
         self.started.append(client)
         return client
 
