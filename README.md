@@ -1,6 +1,7 @@
 # Distributed "Mensch ärgere dich nicht" (Ludo)
 
-Project for the course Distributed Systems (Master DBE, HHZ), Group 2: Amadeus Wasner, Finn-Lukas Bāz, Dilara Akdeniz.
+Project for the course Distributed Systems (Master DBE, HHZ)
+Group 2: Amadeus Wasner, Finn-Lukas Bāz, Dilara Akdeniz.
 
 Several players play Ludo against each other, and several games run at the same time. The game is served by **identical server processes** that form a logical unidirectional ring. The servers find each other by **UDP broadcast**, elect a leader with the **LeLann–Chang–Roberts (LCR)** algorithm, detect crashes with **heartbeats**, repair the ring around a crashed server, and replicate every game to the right neighbour (**primary-backup**), so a game survives the crash of its game master. Clients (humans in the terminal, or bots) find the leader by broadcast and play against the game master server of their game.
 
